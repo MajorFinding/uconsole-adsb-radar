@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=uConsole ADS-B Radar
+GenericName=ATC ADS-B Flight Radar
+Comment=Standalone ATC ADS-B radar screen for ClockworkPi uConsole (1280x720)
+Exec=uconsole-adsb-radar
+Icon=uconsole-adsb-radar
+Terminal=false
+Categories=Utility;Network;HamRadio;
+Keywords=ADSB;Radar;Aviation;RTL-SDR;uConsole;ATC;
+StartupNotify=false
