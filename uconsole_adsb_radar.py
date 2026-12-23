@@ -19,13 +19,16 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import shutil
 import socket
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
+import webbrowser
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -90,9 +93,11 @@ CONFIG_PATH = CONFIG_DIR / "config.json"
 NM_TO_KM = 1.852
 FT_TO_M = 0.3048
 KT_TO_KMH = 1.852
+FPM_TO_MS = 0.00508
 RANGE_STEPS = [10, 25, 50, 100, 200]
 LABEL_MODES = ["full", "callsign", "trails", "minimal"]
 DATA_MODES = ["online", "local", "demo"]
+FONT_OFFSETS = [0, 1, 2, 3, 4]
 
 ONLINE_ENDPOINTS = [
     ("ADSB.FI", "https://opendata.adsb.fi/api/v2/lat/{lat:.4f}/lon/{lon:.4f}/dist/{dist}"),
@@ -270,9 +275,11 @@ UI_STRINGS: Dict[str, Dict[str, Any]] = {
         "det_dist": "DISTANCE",
         "det_brg": "BEARING",
         "det_pos": "POSITION / SOURCE",
-        "keys": "± Range · ↑↓/Tab Select · S Sort · M Mode · T Theme · L Labels · G GPS · C Config · F Full · Q Quit",
+        "keys": "± Rng · ↑↓ Sel · S Sort · M Mode · T Theme · L Lbl · U Unit · W WX · G GPS · C Cfg · F · Q",
         "gps_query": "Querying gpsd (localhost:2947)...",
         "cfg_title": "Station, Airports & Receiver Settings",
+        "wx_loading": "Fetching airport METAR...",
+        "wx_unavailable": "Airport METAR unavailable",
     },
     "de": {
         "alt_band": "HÖHENBAND",
@@ -295,9 +302,11 @@ UI_STRINGS: Dict[str, Dict[str, Any]] = {
         "det_dist": "DISTANZ",
         "det_brg": "PEILUNG",
         "det_pos": "POSITION / QUELLE",
-        "keys": "± Range · ↑↓/Tab Wahl · S Sort · M Modus · T Theme · L Labels · G GPS · C Config · F Voll · Q Ende",
+        "keys": "± Rng · ↑↓ Wahl · S Sort · M Mod · T Theme · L Lbl · U Einh · W WX · G GPS · C Cfg · F · Q",
         "gps_query": "Frage gpsd (localhost:2947) ab...",
         "cfg_title": "Standort, Flughäfen & Empfänger-Optionen",
+        "wx_loading": "Lade Flughafen-METAR...",
+        "wx_unavailable": "Flughafen-METAR nicht erreichbar",
     },
 }
 
@@ -368,6 +377,7 @@ def default_config() -> Dict[str, Any]:
         "theme": "atc-green",
         "label_mode": "full",
         "units": "aviation",
+        "font_size_offset": 3,
         "poll_interval_sec": 6,
         "local_feed_type": "json",
         "local_json_url": "http://127.0.0.1:8080/data/aircraft.json",
@@ -377,6 +387,8 @@ def default_config() -> Dict[str, Any]:
         "show_airports": True,
         "show_coastlines": True,
         "show_sweep": True,
+        "show_weather": True,
+        "weather_icao": "",
         "fullscreen": False,
         "web_ui_enabled": True,
         "web_ui_host": "127.0.0.1",
@@ -439,6 +451,15 @@ def load_config() -> Dict[str, Any]:
             pass
     if cfg.get("language") not in ("en", "de"):
         cfg["language"] = "en"
+    if cfg.get("units") not in ("aviation", "metric"):
+        cfg["units"] = "aviation"
+    try:
+        fo = int(cfg.get("font_size_offset", 3))
+    except (TypeError, ValueError):
+        fo = 3
+    cfg["font_size_offset"] = max(0, min(4, fo))
+    cfg["show_weather"] = bool(cfg.get("show_weather", True))
+    cfg["weather_icao"] = re.sub(r"[^A-Z0-9]", "", str(cfg.get("weather_icao", "")).upper())[:4]
     cfg["airports"] = sanitize_airports(cfg.get("airports"))
     return cfg
 
@@ -462,7 +483,7 @@ WEB_UI_HTML = """<!doctype html>
 <title>uConsole ADS-B Radar — Settings</title>
 <style>
   body { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background:#070a0f; color:#e2e8f0; margin:0; padding:24px; }
-  .wrap { max-width:920px; margin:0 auto; }
+  .wrap { max-width:940px; margin:0 auto; }
   h1 { font-size:20px; color:#4ade80; margin:0 0 6px; }
   p.sub { color:#94a3b8; font-size:12px; margin:0 0 20px; }
   .card { background:#0d131d; border:1px solid #1e293b; padding:16px; margin-bottom:16px; }
@@ -489,17 +510,21 @@ WEB_UI_HTML = """<!doctype html>
   <p class="sub">Live configuration portal for ~/.config/uconsole-adsb-radar/config.json. Changes reload immediately in the PyQt6 radar window.</p>
 
   <div class="card">
-    <h2>Station, Mode &amp; Display</h2>
+    <h2>Station, Units, Font &amp; Display</h2>
     <div class="grid">
       <div><label>Language</label><select id="language"><option value="en">English</option><option value="de">Deutsch</option></select></div>
+      <div><label>Measurement Units</label><select id="units"><option value="aviation">Aviation (ft / kt / NM)</option><option value="metric">Metric (m / km/h / km)</option></select></div>
+      <div><label>UI Font Size (5&quot; uConsole)</label><select id="font_size_offset"><option value="0">Compact (0 pt)</option><option value="1">Small (+1 pt)</option><option value="2">Medium (+2 pt)</option><option value="3">Large (+3 pt · uConsole)</option><option value="4">Extra Large (+4 pt)</option></select></div>
       <div><label>Mode</label><select id="mode"><option value="online">Online (Open APIs)</option><option value="local">Local (AIO v2 SDR)</option><option value="demo">Demo</option></select></div>
       <div><label>Center Label</label><input id="center_label"/></div>
       <div><label>Latitude</label><input id="center_lat" type="number" step="0.0001"/></div>
       <div><label>Longitude</label><input id="center_lon" type="number" step="0.0001"/></div>
+      <div><label>Weather ICAO (empty = auto)</label><input id="weather_icao" placeholder="Auto (nearest / center)" maxlength="4"/></div>
       <div><label>Online Poll (sec)</label><input id="poll_interval_sec" type="number" min="5" max="30"/></div>
     </div>
     <div class="checks">
       <label><input type="checkbox" id="show_airports"/> Show Airports &amp; Runways</label>
+      <label><input type="checkbox" id="show_weather"/> Show Airport Weather (METAR)</label>
       <label><input type="checkbox" id="show_coastlines"/> Show Coastlines</label>
       <label><input type="checkbox" id="show_sweep"/> Radar Sweep</label>
       <label><input type="checkbox" id="aiov2_sdr_control"/> AIO v2 Hook (aiov2_ctl SDR on/off)</label>
@@ -547,13 +572,15 @@ WEB_UI_HTML = """<!doctype html>
 <script>
 let cfg = {};
 async function loadCfg() {
-  const res = await fetch('/api/config');
+  const res = await fetch('/api/config', { cache: 'no-store' });
   cfg = await res.json();
-  for (const k of ['language','mode','center_label','center_lat','center_lon','poll_interval_sec','local_feed_type','local_json_url','local_beast_host','local_beast_port']) {
-    document.getElementById(k).value = cfg[k] ?? '';
+  for (const k of ['language','units','font_size_offset','mode','center_label','center_lat','center_lon','weather_icao','poll_interval_sec','local_feed_type','local_json_url','local_beast_host','local_beast_port']) {
+    const el = document.getElementById(k);
+    if (el) el.value = cfg[k] ?? '';
   }
-  for (const k of ['show_airports','show_coastlines','show_sweep','aiov2_sdr_control']) {
-    document.getElementById(k).checked = Boolean(cfg[k]);
+  for (const k of ['show_airports','show_weather','show_coastlines','show_sweep','aiov2_sdr_control']) {
+    const el = document.getElementById(k);
+    if (el) el.checked = Boolean(cfg[k]);
   }
   renderAirports();
 }
@@ -600,14 +627,16 @@ async function resetDefaults() {
   renderAirports();
 }
 async function saveAll() {
-  for (const k of ['language','mode','center_label','local_feed_type','local_json_url','local_beast_host']) {
+  for (const k of ['language','units','mode','center_label','weather_icao','local_feed_type','local_json_url','local_beast_host']) {
     cfg[k] = document.getElementById(k).value.trim();
   }
+  cfg.font_size_offset = parseInt(document.getElementById('font_size_offset').value, 10);
+  if (!Number.isFinite(cfg.font_size_offset)) cfg.font_size_offset = 3;
   cfg.center_lat = parseFloat(document.getElementById('center_lat').value);
   cfg.center_lon = parseFloat(document.getElementById('center_lon').value);
   cfg.poll_interval_sec = parseInt(document.getElementById('poll_interval_sec').value, 10) || 6;
   cfg.local_beast_port = parseInt(document.getElementById('local_beast_port').value, 10) || 30005;
-  for (const k of ['show_airports','show_coastlines','show_sweep','aiov2_sdr_control']) {
+  for (const k of ['show_airports','show_weather','show_coastlines','show_sweep','aiov2_sdr_control']) {
     cfg[k] = document.getElementById(k).checked;
   }
   const res = await fetch('/api/config', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(cfg) });
@@ -623,8 +652,33 @@ loadCfg();
 """
 
 
+class _ReusableIPv4Server(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+class _ReusableIPv6Server(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, server_address: Tuple[str, int], handler_cls: Any, dual_stack: bool = False) -> None:
+        self._dual_stack = dual_stack
+        super().__init__(server_address, handler_cls)
+
+    def server_bind(self) -> None:
+        if hasattr(socket, "IPPROTO_IPV6") and hasattr(socket, "IPV6_V6ONLY"):
+            try:
+                self.socket.setsockopt(
+                    socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0 if self._dual_stack else 1
+                )
+            except OSError:
+                pass
+        super().server_bind()
+
+
 class LocalWebConfigServer:
-    """Zero-dependency HTTP settings server for browser configuration (default 127.0.0.1:8088)."""
+    """Zero-dependency HTTP settings server with IPv4 + IPv6 dual-stack binding (default :8088)."""
 
     def __init__(
         self,
@@ -633,40 +687,47 @@ class LocalWebConfigServer:
     ) -> None:
         self._get_cfg = get_cfg
         self._on_update = on_update
-        self._server: Optional[ThreadingHTTPServer] = None
-        self._thread: Optional[threading.Thread] = None
+        self._servers: List[ThreadingHTTPServer] = []
+        self._threads: List[threading.Thread] = []
+        self.status: str = "Stopped"
+        self.primary_url: str = "http://localhost:8088"
 
     def start(self, host: str, port: int) -> None:
         self.stop()
         get_cfg_fn = self._get_cfg
         on_update_fn = self._on_update
+        clean_host = (host or "127.0.0.1").strip()
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:
-                return  # keep terminal clean
+                return
 
             def _send(self, code: int, body: bytes, content_type: str) -> None:
                 self.send_response(code)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(body)
 
             def do_GET(self) -> None:
-                if self.path == "/api/config":
+                path = self.path.split("?", 1)[0]
+                if path == "/api/config":
                     payload = json.dumps(get_cfg_fn()).encode("utf-8")
                     self._send(200, payload, "application/json; charset=utf-8")
                 else:
                     self._send(200, WEB_UI_HTML.encode("utf-8"), "text/html; charset=utf-8")
 
             def do_POST(self) -> None:
-                if self.path == "/api/reset-airports":
+                path = self.path.split("?", 1)[0]
+                if path == "/api/reset-airports":
                     next_cfg = dict(get_cfg_fn())
                     next_cfg["airports"] = default_airports()
                     on_update_fn(next_cfg)
                     self._send(200, json.dumps(next_cfg).encode("utf-8"), "application/json")
                     return
-                if self.path == "/api/config":
+                if path == "/api/config":
                     try:
                         length = min(512 * 1024, int(self.headers.get("Content-Length", "0")))
                         raw = self.rfile.read(length).decode("utf-8")
@@ -675,15 +736,24 @@ class LocalWebConfigServer:
                             raise ValueError("Invalid JSON object")
                         next_cfg = dict(get_cfg_fn())
                         for key in (
-                            "language", "mode", "center_label", "local_feed_type",
-                            "local_json_url", "local_beast_host",
+                            "language", "units", "mode", "center_label", "weather_icao",
+                            "local_feed_type", "local_json_url", "local_beast_host",
                         ):
                             if key in incoming and isinstance(incoming[key], str):
                                 next_cfg[key] = incoming[key].strip()
                         if next_cfg.get("language") not in ("en", "de"):
                             next_cfg["language"] = "en"
+                        if next_cfg.get("units") not in ("aviation", "metric"):
+                            next_cfg["units"] = "aviation"
                         if next_cfg.get("mode") not in DATA_MODES:
                             next_cfg["mode"] = "online"
+                        next_cfg["weather_icao"] = re.sub(
+                            r"[^A-Z0-9]", "", str(next_cfg.get("weather_icao", "")).upper()
+                        )[:4]
+                        if "font_size_offset" in incoming:
+                            next_cfg["font_size_offset"] = max(
+                                0, min(4, int(incoming["font_size_offset"]))
+                            )
                         for fkey, lo, hi in (("center_lat", -90.0, 90.0), ("center_lon", -180.0, 180.0)):
                             if fkey in incoming:
                                 val = float(incoming[fkey])
@@ -693,7 +763,10 @@ class LocalWebConfigServer:
                             next_cfg["poll_interval_sec"] = max(5, min(30, int(incoming["poll_interval_sec"])))
                         if "local_beast_port" in incoming:
                             next_cfg["local_beast_port"] = max(1, min(65535, int(incoming["local_beast_port"])))
-                        for bkey in ("show_airports", "show_coastlines", "show_sweep", "aiov2_sdr_control"):
+                        for bkey in (
+                            "show_airports", "show_weather", "show_coastlines",
+                            "show_sweep", "aiov2_sdr_control",
+                        ):
                             if bkey in incoming:
                                 next_cfg[bkey] = bool(incoming[bkey])
                         if "airports" in incoming:
@@ -705,22 +778,68 @@ class LocalWebConfigServer:
                     return
                 self._send(404, b"Not found", "text/plain")
 
-        try:
-            self._server = ThreadingHTTPServer((host, port), Handler)
-            self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-            self._thread.start()
-        except Exception:
-            self._server = None
+        bound_desc: List[str] = []
+        errors: List[str] = []
 
-    def stop(self) -> None:
-        if self._server:
+        if clean_host in ("0.0.0.0", "::", ""):
+            # Try single dual-stack IPv6 socket first (handles IPv4 LAN + 127.0.0.1 + ::1)
             try:
-                self._server.shutdown()
-                self._server.server_close()
+                srv6 = _ReusableIPv6Server(("::", port), Handler, dual_stack=True)
+                self._servers.append(srv6)
+                bound_desc.append(f"0.0.0.0 & :: :{port}")
+            except Exception as exc6:
+                errors.append(str(exc6))
+                try:
+                    srv4 = _ReusableIPv4Server(("0.0.0.0", port), Handler)
+                    self._servers.append(srv4)
+                    bound_desc.append(f"0.0.0.0:{port}")
+                except Exception as exc4:
+                    errors.append(str(exc4))
+            self.primary_url = f"http://localhost:{port}"
+        elif clean_host in ("127.0.0.1", "localhost", "::1"):
+            # Bind BOTH IPv4 127.0.0.1 and IPv6 ::1 so http://localhost:<port> always connects
+            try:
+                srv4 = _ReusableIPv4Server(("127.0.0.1", port), Handler)
+                self._servers.append(srv4)
+                bound_desc.append(f"127.0.0.1:{port}")
+            except Exception as exc4:
+                errors.append(f"IPv4: {exc4}")
+            try:
+                srv6 = _ReusableIPv6Server(("::1", port), Handler, dual_stack=False)
+                self._servers.append(srv6)
+                bound_desc.append(f"[::1]:{port}")
             except Exception:
                 pass
-            self._server = None
-        self._thread = None
+            self.primary_url = f"http://localhost:{port}"
+        else:
+            try:
+                srv = _ReusableIPv4Server((clean_host, port), Handler)
+                self._servers.append(srv)
+                bound_desc.append(f"{clean_host}:{port}")
+            except Exception as exc:
+                errors.append(str(exc))
+            self.primary_url = f"http://{clean_host}:{port}"
+
+        for srv in self._servers:
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            self._threads.append(th)
+
+        if bound_desc:
+            self.status = f"Running on http://localhost:{port} ({', '.join(bound_desc)})"
+        else:
+            self.status = f"Failed to bind port {port}: {'; '.join(errors) or 'unknown error'}"
+
+    def stop(self) -> None:
+        for srv in self._servers:
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass
+        self._servers.clear()
+        self._threads.clear()
+        self.status = "Disabled"
 
 
 class AioV2Controller:
@@ -1053,6 +1172,127 @@ def fetch_json_url(url: str, timeout: float = 5.0) -> Dict[str, Any]:
         return json.loads(fh.read().decode("utf-8"))
 
 
+def fetch_text_url(url: str, timeout: float = 5.0) -> str:
+    headers = {"User-Agent": "uConsole-ADSB-Radar/1.2 (+https://github.com/MajorFinding/uconsole-adsb-radar)"}
+    if requests is not None:
+        resp = requests.get(url, headers=headers, timeout=timeout)
+        resp.raise_for_status()
+        return resp.text
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as fh:
+        return fh.read().decode("utf-8", errors="replace")
+
+
+def resolve_weather_icao(cfg: Dict[str, Any]) -> str:
+    explicit = re.sub(r"[^A-Z0-9]", "", str(cfg.get("weather_icao", "")).upper())
+    if len(explicit) == 4:
+        return explicit
+    lbl = str(cfg.get("center_label", "")).strip().upper()
+    if re.fullmatch(r"[A-Z]{4}", lbl):
+        return lbl
+    airports = cfg.get("airports") or []
+    if airports:
+        c_lat = float(cfg.get("center_lat", 50.0379))
+        c_lon = float(cfg.get("center_lon", 8.5622))
+        best = min(
+            airports,
+            key=lambda a: compute_distance_bearing(c_lat, c_lon, float(a["lat"]), float(a["lon"]))[0],
+        )
+        return str(best["icao"]).upper()[:4]
+    return "EDDF"
+
+
+def _parse_raw_metar(icao: str, raw: str) -> Dict[str, Any]:
+    raw_clean = " ".join(raw.strip().split())
+    wdir: Any = None
+    wspd: Optional[int] = None
+    wgst: Optional[int] = None
+    m_wind = re.search(r"\b(VRB|\d{3})(\d{2,3})(?:G(\d{2,3}))?KT\b", raw_clean)
+    if m_wind:
+        wdir = "VRB" if m_wind.group(1) == "VRB" else int(m_wind.group(1))
+        wspd = int(m_wind.group(2))
+        wgst = int(m_wind.group(3)) if m_wind.group(3) else None
+    temp_c: Optional[int] = None
+    dewp_c: Optional[int] = None
+    m_temp = re.search(r"\b(M?\d{2})/(M?\d{2})\b", raw_clean)
+    if m_temp:
+        t_s, d_s = m_temp.group(1), m_temp.group(2)
+        temp_c = -int(t_s[1:]) if t_s.startswith("M") else int(t_s)
+        dewp_c = -int(d_s[1:]) if d_s.startswith("M") else int(d_s)
+    qnh: Optional[int] = None
+    m_qnh = re.search(r"\bQ(\d{4})\b", raw_clean)
+    if m_qnh:
+        qnh = int(m_qnh.group(1))
+    else:
+        m_alt = re.search(r"\bA(\d{4})\b", raw_clean)
+        if m_alt:
+            qnh = int(round((int(m_alt.group(1)) / 100.0) * 33.8639))
+    sky = "CAVOK" if "CAVOK" in raw_clean else "CLR"
+    m_cld = re.findall(r"\b(FEW|SCT|BKN|OVC|VV)(\d{3})\b", raw_clean)
+    if m_cld:
+        sky = f"{m_cld[-1][0]}{m_cld[-1][1]}"
+    flt_cat = "VFR"
+    if any(c in ("BKN", "OVC", "VV") and int(h) < 5 for c, h in m_cld):
+        flt_cat = "LIFR"
+    elif any(c in ("BKN", "OVC", "VV") and int(h) < 10 for c, h in m_cld):
+        flt_cat = "IFR"
+    elif any(c in ("BKN", "OVC") and int(h) <= 30 for c, h in m_cld):
+        flt_cat = "MVFR"
+    return {
+        "icao": icao,
+        "flight_category": flt_cat,
+        "wind_dir": wdir,
+        "wind_kt": wspd,
+        "wind_gust_kt": wgst,
+        "temp_c": temp_c,
+        "dewpoint_c": dewp_c,
+        "qnh_hpa": qnh,
+        "sky": sky,
+        "raw": raw_clean,
+    }
+
+
+def fetch_airport_metar(icao: str) -> Optional[Dict[str, Any]]:
+    clean = re.sub(r"[^A-Z0-9]", "", icao.upper())[:4]
+    if len(clean) != 4:
+        return None
+    # 1. NOAA AviationWeather.gov open JSON API (no API key)
+    try:
+        url = f"https://aviationweather.gov/api/data/metar?ids={urllib.parse.quote(clean)}&format=json"
+        data = fetch_json_url(url, timeout=5.0)
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            item = data[0]
+            raw_ob = str(item.get("rawOb") or "").strip()
+            parsed = _parse_raw_metar(clean, raw_ob) if raw_ob else {"icao": clean, "raw": clean}
+            if item.get("fltCat"):
+                parsed["flight_category"] = str(item["fltCat"]).upper()
+            if item.get("wdir") is not None:
+                parsed["wind_dir"] = item["wdir"]
+            if isinstance(item.get("wspd"), (int, float)):
+                parsed["wind_kt"] = int(round(float(item["wspd"])))
+            if isinstance(item.get("wgst"), (int, float)):
+                parsed["wind_gust_kt"] = int(round(float(item["wgst"])))
+            if isinstance(item.get("temp"), (int, float)):
+                parsed["temp_c"] = int(round(float(item["temp"])))
+            if isinstance(item.get("dewp"), (int, float)):
+                parsed["dewpoint_c"] = int(round(float(item["dewp"])))
+            if isinstance(item.get("altim"), (int, float)):
+                parsed["qnh_hpa"] = int(round(float(item["altim"])))
+            return parsed
+    except Exception:
+        pass
+    # 2. VATSIM plain-text METAR fallback
+    try:
+        txt = fetch_text_url(
+            f"https://metar.vatsim.net/metar.php?id={urllib.parse.quote(clean)}", timeout=4.5
+        ).strip()
+        if txt and clean in txt.upper():
+            return _parse_raw_metar(clean, txt.splitlines()[0])
+    except Exception:
+        pass
+    return None
+
+
 def query_gpsd_once(
     host: str = "127.0.0.1", port: int = 2947, timeout: float = 3.0
 ) -> Tuple[Optional[Tuple[float, float]], str]:
@@ -1098,18 +1338,25 @@ class DataFetcherSignals(QObject):
     data_ready = pyqtSignal(list, str)
     error_occurred = pyqtSignal(str)
     gps_ready = pyqtSignal(object, str)
+    weather_ready = pyqtSignal(object)
     web_config_updated = pyqtSignal(dict)
 
 
 class RadarScopeWidget(QWidget):
-    """Circular ATC Radar Scope (~700x700 px) rendered with QPainter."""
+    """Circular ATC Radar Scope (700x720 px) rendered with QPainter."""
 
     aircraft_selected = pyqtSignal(str)
     zoom_requested = pyqtSignal(int)
 
+    SCOPE_W = 700
+    SCOPE_H = 720
+    CX = 350.0
+    CY = 360.0
+    RADIUS = 302.0
+
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setFixedSize(720, 720)
+        self.setFixedSize(self.SCOPE_W, self.SCOPE_H)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.CrossCursor)
 
@@ -1121,6 +1368,7 @@ class RadarScopeWidget(QWidget):
         self.language: str = "en"
         self.label_mode: str = "full"
         self.units: str = "aviation"
+        self.font_size_offset: int = 3
         self.center_lat: float = 50.0379
         self.center_lon: float = 8.5622
         self.center_label: str = "EDDF"
@@ -1141,9 +1389,8 @@ class RadarScopeWidget(QWidget):
             self.update()
 
     def _nm_to_xy(self, east_nm: float, north_nm: float) -> Tuple[float, float]:
-        cx, cy, r = 360.0, 360.0, 324.0
-        px_per_nm = r / float(self.range_nm)
-        return cx + east_nm * px_per_nm, cy - north_nm * px_per_nm
+        px_per_nm = self.RADIUS / float(self.range_nm)
+        return self.CX + east_nm * px_per_nm, self.CY - north_nm * px_per_nm
 
     def _alt_color(self, ac: Aircraft) -> QColor:
         if ac.squawk in ("7700", "7600", "7500"):
@@ -1173,11 +1420,11 @@ class RadarScopeWidget(QWidget):
 
     def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
         pos = event.position()
-        dx = pos.x() - 360.0
-        dy = 360.0 - pos.y()
+        dx = pos.x() - self.CX
+        dy = self.CY - pos.y()
         dist_px = math.hypot(dx, dy)
-        if dist_px <= 324.0:
-            dist_nm = (dist_px / 324.0) * self.range_nm
+        if dist_px <= self.RADIUS:
+            dist_nm = (dist_px / self.RADIUS) * self.range_nm
             brg = (math.degrees(math.atan2(dx, dy)) + 360.0) % 360.0
             self.cursor_info = (dist_nm, brg)
         else:
@@ -1204,7 +1451,10 @@ class RadarScopeWidget(QWidget):
 
         t = self.theme
         s_txt = UI_STRINGS.get(self.language, UI_STRINGS["en"])
-        cx, cy, radius = 360.0, 360.0, 324.0
+        cx, cy, radius = self.CX, self.CY, self.RADIUS
+        pt = max(0, min(4, int(self.font_size_offset)))
+        hud_pt = 8 + min(3, pt)
+        lbl_pt = 8 + pt
 
         painter.fillRect(self.rect(), QColor(t["bg_canvas"]))
 
@@ -1264,7 +1514,7 @@ class RadarScopeWidget(QWidget):
 
         # User-editable airports & runways
         if self.show_airports:
-            apt_font = QFont("Monospace", 9, QFont.Weight.DemiBold)
+            apt_font = QFont("Monospace", lbl_pt, QFont.Weight.DemiBold)
             painter.setFont(apt_font)
             for apt in self.airports:
                 e, n = latlon_to_local_nm(self.center_lat, self.center_lon, apt["lat"], apt["lon"])
@@ -1280,7 +1530,7 @@ class RadarScopeWidget(QWidget):
                 painter.setPen(QPen(QColor(t["airport"]), 1.1))
                 painter.drawText(QPointF(ax + 7, ay - 4), str(apt["icao"]))
 
-        ring_font = QFont("Monospace", 9)
+        ring_font = QFont("Monospace", hud_pt)
         painter.setFont(ring_font)
         painter.setPen(QColor(t["text_muted"]))
         for frac in (0.25, 0.50, 0.75, 1.0):
@@ -1291,7 +1541,7 @@ class RadarScopeWidget(QWidget):
                 if self.units == "metric"
                 else (f"{int(val)}NM" if val.is_integer() else f"{val:.1f}NM")
             )
-            painter.drawText(QPointF(cx + 5, cy - r + 14), lbl)
+            painter.drawText(QPointF(cx + 5, cy - r + 13 + pt), lbl)
 
         painter.setPen(QPen(QColor(t["accent"]), 1.5))
         painter.drawLine(QPointF(cx - 7, cy), QPointF(cx + 7, cy))
@@ -1364,11 +1614,12 @@ class RadarScopeWidget(QWidget):
                 painter.drawLine(QPointF(px - b, py + b), QPointF(px - b, py + b - arm))
 
             if show_full or show_cs or is_sel:
-                lx, ly = px + 11.0, py - 8.0
+                lx, ly = px + 11.0, py - 6.0
+                cs_pt = (lbl_pt + 1) if is_sel else lbl_pt
                 painter.setFont(
                     QFont(
                         "Monospace",
-                        10 if is_sel else 9,
+                        cs_pt,
                         QFont.Weight.Bold if is_sel else QFont.Weight.DemiBold,
                     )
                 )
@@ -1386,9 +1637,9 @@ class RadarScopeWidget(QWidget):
                         alt_s = f"FL{int(round(ac.alt_ft / 100)):03d}"
                     else:
                         alt_s = f"{int(round(ac.alt_ft / 100) * 100)}"
-                    painter.setFont(QFont("Monospace", 9))
+                    painter.setFont(QFont("Monospace", max(8, lbl_pt - 1)))
                     painter.setPen(QColor(t["text_secondary"]))
-                    painter.drawText(QPointF(lx, ly + 13), f"{alt_s}{v_arr}")
+                    painter.drawText(QPointF(lx, ly + cs_pt * 1.45), f"{alt_s}{v_arr}")
 
         painter.restore()
 
@@ -1396,7 +1647,7 @@ class RadarScopeWidget(QWidget):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawEllipse(QPointF(cx, cy), radius, radius)
 
-        painter.setFont(QFont("Monospace", 9, QFont.Weight.DemiBold))
+        painter.setFont(QFont("Monospace", hud_pt, QFont.Weight.DemiBold))
         for deg in range(0, 360, 5):
             rad = math.radians(deg - 90.0)
             is_maj = deg % 30 == 0
@@ -1413,7 +1664,7 @@ class RadarScopeWidget(QWidget):
                 QPointF(cx + math.cos(rad) * radius, cy + math.sin(rad) * radius),
             )
             if is_maj:
-                lbl_r = radius + 16.0
+                lbl_r = radius + 19.0 + min(4, pt)
                 lx = cx + math.cos(rad) * lbl_r
                 ly = cy + math.sin(rad) * lbl_r
                 txt = {0: "N", 90: "E", 180: "S", 270: "W"}.get(deg, f"{deg:03d}")
@@ -1421,105 +1672,162 @@ class RadarScopeWidget(QWidget):
                     QColor(t["accent"] if deg in (0, 90, 180, 270) else t["text_muted"])
                 )
                 painter.drawText(
-                    QRectF(lx - 18, ly - 9, 36, 18), Qt.AlignmentFlag.AlignCenter, txt
+                    QRectF(lx - 24, ly - 11, 48, 22), Qt.AlignmentFlag.AlignCenter, txt
                 )
 
-        hud_font = QFont("Monospace", 9)
+        hud_font = QFont("Monospace", hud_pt)
+        line_h = hud_pt + 7
         painter.setFont(hud_font)
         painter.setPen(QColor(t["text_secondary"]))
-        painter.drawText(12, 22, s_txt["alt_band"])
+        painter.drawText(10, 14 + hud_pt, s_txt["alt_band"])
         bands = [
-            (t["alt_low"], "< 3.0 km" if self.units == "metric" else "< 10k ft"),
-            (t["alt_mid"], "3.0–7.6 km" if self.units == "metric" else "10k–25k"),
-            (t["alt_high"], "> 7.6 km" if self.units == "metric" else "> FL250"),
+            (t["alt_low"], "< 3000 m" if self.units == "metric" else "< 10k ft"),
+            (t["alt_mid"], "3–7.6 km" if self.units == "metric" else "10k–25k"),
+            (t["alt_high"], "> 7600 m" if self.units == "metric" else "> FL250"),
         ]
         for idx, (c_hex, label) in enumerate(bands):
-            y = 36 + idx * 15
-            painter.fillRect(12, y - 8, 8, 8, QColor(c_hex))
+            y = 14 + hud_pt + (idx + 1) * line_h
+            painter.fillRect(10, int(y - hud_pt + 1), 9, 9, QColor(c_hex))
             painter.setPen(QColor(t["text_muted"]))
-            painter.drawText(25, y, label)
+            painter.drawText(24, int(y), label)
 
         rng_txt = (
             f"{int(round(self.range_nm * NM_TO_KM))} km"
             if self.units == "metric"
             else f"{self.range_nm} NM"
         )
-        painter.setFont(QFont("Monospace", 11, QFont.Weight.Bold))
+        painter.setFont(QFont("Monospace", hud_pt + 2, QFont.Weight.Bold))
         painter.setPen(QColor(t["accent"]))
-        painter.drawText(QRectF(560, 10, 148, 20), Qt.AlignmentFlag.AlignRight, rng_txt)
+        painter.drawText(QRectF(520, 8, 170, 26), Qt.AlignmentFlag.AlignRight, rng_txt)
         painter.setFont(hud_font)
         painter.setPen(QColor(t["text_muted"]))
         age = max(0, int(time.time() - self.last_update_ts))
-        painter.drawText(QRectF(560, 29, 148, 16), Qt.AlignmentFlag.AlignRight, f"UPD {age}s")
+        painter.drawText(QRectF(520, 14 + hud_pt + 8, 170, 20), Qt.AlignmentFlag.AlignRight, f"UPD {age}s")
 
         if self.cursor_info:
             d_nm, brg = self.cursor_info
             d_txt = f"{d_nm * NM_TO_KM:.1f} km" if self.units == "metric" else f"{d_nm:.1f} NM"
             painter.setPen(QColor(t["text_secondary"]))
-            painter.drawText(12, 694, f"BRG {int(round(brg)):03d}°")
+            painter.drawText(10, int(708 - line_h), f"BRG {int(round(brg)):03d}°")
             painter.setPen(QColor(t["text_muted"]))
-            painter.drawText(12, 709, f"DST {d_txt}")
+            painter.drawText(10, 708, f"DST {d_txt}")
 
         painter.setPen(QColor(t["text_secondary"]))
         painter.drawText(
-            QRectF(500, 682, 208, 16), Qt.AlignmentFlag.AlignRight, self.center_label
+            QRectF(420, int(692 - line_h), 270, 22), Qt.AlignmentFlag.AlignRight, self.center_label
         )
         painter.setPen(QColor(t["text_muted"]))
         coord_s = f"{format_coord(self.center_lat, 'N', 'S')} {format_coord(self.center_lon, 'E', 'W')}"
-        painter.drawText(QRectF(500, 698, 208, 16), Qt.AlignmentFlag.AlignRight, coord_s)
+        painter.drawText(QRectF(420, 692, 270, 22), Qt.AlignmentFlag.AlignRight, coord_s)
 
 
 class ConfigDialog(QDialog):
-    """Tabbed configuration dialog for Station, Custom Airports/Runways, Feeds & Web UI."""
+    """Tabbed configuration dialog for Station, Font Size, Units, Weather, Airports & Web UI."""
 
-    def __init__(self, cfg: Dict[str, Any], parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        cfg: Dict[str, Any],
+        web_ui_status: str = "",
+        web_ui_url: str = "http://localhost:8088",
+        parent: Optional[QWidget] = None,
+    ) -> None:
         super().__init__(parent)
         self.cfg = dict(cfg)
-        self.airports: List[Dict[str, Any]] = json.loads(json.dumps(cfg.get("airports", default_airports())))
+        self._web_ui_url = web_ui_url
+        self.airports: List[Dict[str, Any]] = json.loads(
+            json.dumps(cfg.get("airports", default_airports()))
+        )
         lang = cfg.get("language", "en")
         self.setWindowTitle(UI_STRINGS.get(lang, UI_STRINGS["en"])["cfg_title"])
-        self.setMinimumSize(620, 520)
+        self.resize(820, 630)
+        self.setMaximumSize(1240, 690)
 
         root = QVBoxLayout(self)
         tabs = QTabWidget()
 
-        # Tab 1: Station & Display
+        # Tab 1: Station, Units, Font Size & Display (compact 2-column grid for 1280x720)
         tab_station = QWidget()
-        f1 = QFormLayout(tab_station)
+        g1 = QGridLayout(tab_station)
+        g1.setHorizontalSpacing(14)
+        g1.setVerticalSpacing(10)
 
         self.lang_combo = QComboBox()
         self.lang_combo.addItem("English (Default)", "en")
         self.lang_combo.addItem("Deutsch", "de")
         self.lang_combo.setCurrentIndex(0 if lang == "en" else 1)
-        f1.addRow("Language / Sprache:", self.lang_combo)
+
+        self.units_combo = QComboBox()
+        self.units_combo.addItem("Aviation (ft · kt · NM)", "aviation")
+        self.units_combo.addItem("Metric (m · km/h · km)", "metric")
+        self.units_combo.setCurrentIndex(1 if cfg.get("units") == "metric" else 0)
+
+        self.font_combo = QComboBox()
+        font_labels = [
+            (0, "Compact (0 pt)"),
+            (1, "Small (+1 pt)"),
+            (2, "Medium (+2 pt)"),
+            (3, 'Large (+3 pt · uConsole 5")'),
+            (4, "Extra Large (+4 pt)"),
+        ]
+        cur_fo = max(0, min(4, int(cfg.get("font_size_offset", 3))))
+        for val, lbl in font_labels:
+            self.font_combo.addItem(lbl, val)
+        self.font_combo.setCurrentIndex(cur_fo)
 
         self.preset_combo = QComboBox()
         self._rebuild_preset_combo()
         self.preset_combo.currentIndexChanged.connect(self._on_preset)
-        f1.addRow("Quick Center:", self.preset_combo)
 
         self.lat_edit = QLineEdit(f"{cfg['center_lat']:.4f}")
         self.lon_edit = QLineEdit(f"{cfg['center_lon']:.4f}")
         self.lbl_edit = QLineEdit(str(cfg["center_label"]))
-        f1.addRow("Latitude:", self.lat_edit)
-        f1.addRow("Longitude:", self.lon_edit)
-        f1.addRow("Station Label:", self.lbl_edit)
+
+        self.wx_icao_edit = QLineEdit(str(cfg.get("weather_icao", "")))
+        self.wx_icao_edit.setPlaceholderText("Auto (nearest / center)")
+        self.wx_icao_edit.setMaxLength(4)
 
         self.poll_spin = QSpinBox()
         self.poll_spin.setRange(5, 30)
         self.poll_spin.setValue(int(cfg["poll_interval_sec"]))
         self.poll_spin.setSuffix(" s")
-        f1.addRow("Online Polling:", self.poll_spin)
+
+        g1.addWidget(QLabel("Measurement Units:"), 0, 0)
+        g1.addWidget(self.units_combo, 0, 1)
+        g1.addWidget(QLabel("UI Font Size:"), 0, 2)
+        g1.addWidget(self.font_combo, 0, 3)
+
+        g1.addWidget(QLabel("Language / Sprache:"), 1, 0)
+        g1.addWidget(self.lang_combo, 1, 1)
+        g1.addWidget(QLabel("Online Polling:"), 1, 2)
+        g1.addWidget(self.poll_spin, 1, 3)
+
+        g1.addWidget(QLabel("Quick Center:"), 2, 0)
+        g1.addWidget(self.preset_combo, 2, 1, 1, 3)
+
+        g1.addWidget(QLabel("Latitude:"), 3, 0)
+        g1.addWidget(self.lat_edit, 3, 1)
+        g1.addWidget(QLabel("Longitude:"), 3, 2)
+        g1.addWidget(self.lon_edit, 3, 3)
+
+        g1.addWidget(QLabel("Station Label:"), 4, 0)
+        g1.addWidget(self.lbl_edit, 4, 1)
+        g1.addWidget(QLabel("Weather ICAO:"), 4, 2)
+        g1.addWidget(self.wx_icao_edit, 4, 3)
 
         self.apt_chk = QCheckBox("Show Airports & Runways")
         self.apt_chk.setChecked(bool(cfg["show_airports"]))
+        self.wx_chk = QCheckBox("Show Airport Weather (METAR)")
+        self.wx_chk.setChecked(bool(cfg.get("show_weather", True)))
         self.coast_chk = QCheckBox("Show Coastlines & Borders")
         self.coast_chk.setChecked(bool(cfg["show_coastlines"]))
         self.sweep_chk = QCheckBox("Radar Sweep Animation")
         self.sweep_chk.setChecked(bool(cfg["show_sweep"]))
-        f1.addRow(self.apt_chk)
-        f1.addRow(self.coast_chk)
-        f1.addRow(self.sweep_chk)
+
+        g1.addWidget(self.apt_chk, 5, 0, 1, 2)
+        g1.addWidget(self.wx_chk, 5, 2, 1, 2)
+        g1.addWidget(self.coast_chk, 6, 0, 1, 2)
+        g1.addWidget(self.sweep_chk, 6, 2, 1, 2)
+        g1.setRowStretch(7, 1)
         tabs.addTab(tab_station, "Station & Display")
 
         # Tab 2: Custom Airports & Runways
@@ -1531,15 +1839,15 @@ class ConfigDialog(QDialog):
 
         add_grid = QGridLayout()
         self.a_icao = QLineEdit()
-        self.a_icao.setPlaceholderText("ICAO (e.g. LOWI)")
+        self.a_icao.setPlaceholderText("ICAO (LOWI)")
         self.a_name = QLineEdit()
         self.a_name.setPlaceholderText("Name / City")
         self.a_lat = QLineEdit()
-        self.a_lat.setPlaceholderText("Lat (47.2602)")
+        self.a_lat.setPlaceholderText("47.2602")
         self.a_lon = QLineEdit()
-        self.a_lon.setPlaceholderText("Lon (11.3440)")
+        self.a_lon.setPlaceholderText("11.3440")
         self.a_hdg = QLineEdit("90")
-        self.a_hdg.setPlaceholderText("RWY deg (78, 160)")
+        self.a_hdg.setPlaceholderText("78, 160")
         self.a_len = QLineEdit("1.80")
         add_grid.addWidget(QLabel("ICAO"), 0, 0)
         add_grid.addWidget(QLabel("Name"), 0, 1)
@@ -1594,13 +1902,26 @@ class ConfigDialog(QDialog):
 
         self.web_chk = QCheckBox("Enable Browser Settings UI (http://localhost:<port>)")
         self.web_chk.setChecked(bool(cfg.get("web_ui_enabled", True)))
-        self.web_host_edit = QLineEdit(str(cfg.get("web_ui_host", "127.0.0.1")))
+        self.web_host_combo = QComboBox()
+        self.web_host_combo.addItem("Localhost only (127.0.0.1 + ::1)", "127.0.0.1")
+        self.web_host_combo.addItem("LAN + Localhost (0.0.0.0 — all interfaces)", "0.0.0.0")
+        cur_host = str(cfg.get("web_ui_host", "127.0.0.1")).strip()
+        self.web_host_combo.setCurrentIndex(1 if cur_host in ("0.0.0.0", "::", "") else 0)
         self.web_port_spin = QSpinBox()
         self.web_port_spin.setRange(1024, 65535)
         self.web_port_spin.setValue(int(cfg.get("web_ui_port", 8088)))
         f3.addRow(self.web_chk)
-        f3.addRow("Web UI Bind Host:", self.web_host_edit)
+        f3.addRow("Web UI Bind:", self.web_host_combo)
         f3.addRow("Web UI Port:", self.web_port_spin)
+
+        status_row = QHBoxLayout()
+        lbl_wstat = QLabel(web_ui_status or "—")
+        lbl_wstat.setWordWrap(True)
+        btn_open_web = QPushButton("Open Browser")
+        btn_open_web.clicked.connect(lambda: webbrowser.open(self._web_ui_url))
+        status_row.addWidget(lbl_wstat, stretch=1)
+        status_row.addWidget(btn_open_web)
+        f3.addRow("Web UI Status:", status_row)
         tabs.addTab(tab_feeds, "Feeds & Hardware")
 
         root.addWidget(tabs)
@@ -1623,7 +1944,7 @@ class ConfigDialog(QDialog):
         self.apt_list.clear()
         for a in self.airports:
             rw = ", ".join(f"{int(round(r['heading_deg']))}°" for r in a.get("runways", []))
-            txt = f"{a['icao']:6s} {a['name']:22s} ({a['lat']:.3f}, {a['lon']:.3f})  RWY: {rw}"
+            txt = f"{a['icao']:6s} {a['name']:20s} ({a['lat']:.3f}, {a['lon']:.3f}) RWY: {rw}"
             item = QListWidgetItem(txt)
             item.setData(Qt.ItemDataRole.UserRole, a["icao"])
             self.apt_list.addItem(item)
@@ -1700,6 +2021,8 @@ class ConfigDialog(QDialog):
     def result_config(self) -> Dict[str, Any]:
         out = dict(self.cfg)
         out["language"] = self.lang_combo.currentData()
+        out["units"] = self.units_combo.currentData()
+        out["font_size_offset"] = int(self.font_combo.currentData())
         try:
             lat = float(self.lat_edit.text().strip())
             lon = float(self.lon_edit.text().strip())
@@ -1709,6 +2032,7 @@ class ConfigDialog(QDialog):
         except ValueError:
             pass
         out["center_label"] = self.lbl_edit.text().strip()[:12] or "CENTER"
+        out["weather_icao"] = re.sub(r"[^A-Z0-9]", "", self.wx_icao_edit.text().upper())[:4]
         out["poll_interval_sec"] = self.poll_spin.value()
         out["local_feed_type"] = self.feed_combo.currentData()
         out["local_json_url"] = self.json_edit.text().strip()
@@ -1716,10 +2040,11 @@ class ConfigDialog(QDialog):
         out["local_beast_port"] = self.beast_port_spin.value()
         out["aiov2_sdr_control"] = self.aio_chk.isChecked()
         out["show_airports"] = self.apt_chk.isChecked()
+        out["show_weather"] = self.wx_chk.isChecked()
         out["show_coastlines"] = self.coast_chk.isChecked()
         out["show_sweep"] = self.sweep_chk.isChecked()
         out["web_ui_enabled"] = self.web_chk.isChecked()
-        out["web_ui_host"] = self.web_host_edit.text().strip() or "127.0.0.1"
+        out["web_ui_host"] = str(self.web_host_combo.currentData() or "127.0.0.1")
         out["web_ui_port"] = self.web_port_spin.value()
         out["airports"] = self.airports
         return out
@@ -1742,6 +2067,8 @@ class MainWindow(QMainWindow):
         self.gps_active: bool = False
         self.status_notice: str = ""
         self.sdr_rail_on: bool = False
+        self.weather_data: Optional[Dict[str, Any]] = None
+        self.weather_loading: bool = False
 
         self.aio = AioV2Controller()
         self.beast = BeastTcpReader()
@@ -1750,6 +2077,7 @@ class MainWindow(QMainWindow):
         self.signals.data_ready.connect(self._on_data_ready)
         self.signals.error_occurred.connect(self._on_fetch_error)
         self.signals.gps_ready.connect(self._on_gps_ready)
+        self.signals.weather_ready.connect(self._on_weather_ready)
         self.signals.web_config_updated.connect(self._apply_external_config)
 
         self.web_ui = LocalWebConfigServer(
@@ -1770,8 +2098,13 @@ class MainWindow(QMainWindow):
         self.fast_timer.timeout.connect(self._on_fast_tick)
         self.fast_timer.start(1000)
 
+        self.weather_timer = QTimer(self)
+        self.weather_timer.timeout.connect(self._poll_weather)
+        self.weather_timer.start(300_000)  # refresh METAR every 5 minutes
+
         self._apply_mode_hooks()
         self._poll_data()
+        self._poll_weather()
 
         if self.cfg.get("fullscreen"):
             self.showFullScreen()
@@ -1779,12 +2112,17 @@ class MainWindow(QMainWindow):
     def _tr(self) -> Dict[str, Any]:
         return UI_STRINGS.get(str(self.cfg.get("language", "en")), UI_STRINGS["en"])
 
+    def _font_offset(self) -> int:
+        return max(0, min(4, int(self.cfg.get("font_size_offset", 3))))
+
     def _sync_web_ui(self) -> None:
         if self.cfg.get("web_ui_enabled", True):
             self.web_ui.start(
                 str(self.cfg.get("web_ui_host", "127.0.0.1")),
                 int(self.cfg.get("web_ui_port", 8088)),
             )
+            if self.web_ui.status.startswith("Failed"):
+                self._set_notice(f"Web UI: {self.web_ui.status}")
         else:
             self.web_ui.stop()
 
@@ -1794,11 +2132,13 @@ class MainWindow(QMainWindow):
         save_config(self.cfg)
         self.poll_timer.setInterval(int(self.cfg["poll_interval_sec"]) * 1000)
         self.beast.update_reference(self.cfg["center_lat"], self.cfg["center_lon"])
+        self._apply_theme()
         self._sync_scope_settings()
         self._apply_mode_hooks()
         if self.cfg["mode"] == "demo":
             self.demo.reset(self.cfg["center_lat"], self.cfg["center_lon"])
         self._poll_data()
+        self._poll_weather()
         self._refresh_views()
         self._set_notice("Config updated from Browser Web UI")
 
@@ -1815,15 +2155,14 @@ class MainWindow(QMainWindow):
         h_layout.addWidget(self.scope)
 
         self.sidebar = QWidget()
-        self.sidebar.setFixedWidth(560)
+        self.sidebar.setFixedWidth(580)
         sb = QVBoxLayout(self.sidebar)
         sb.setContentsMargins(0, 0, 0, 0)
         sb.setSpacing(0)
 
         self.status_bar_frame = QFrame()
-        self.status_bar_frame.setFixedHeight(42)
         st_l = QHBoxLayout(self.status_bar_frame)
-        st_l.setContentsMargins(12, 0, 12, 0)
+        st_l.setContentsMargins(10, 0, 10, 0)
         self.lbl_status_left = QLabel()
         self.lbl_status_right = QLabel()
         self.lbl_status_right.setAlignment(
@@ -1834,18 +2173,18 @@ class MainWindow(QMainWindow):
         sb.addWidget(self.status_bar_frame)
 
         self.ctrl_frame = QFrame()
-        self.ctrl_frame.setFixedHeight(38)
         cl = QHBoxLayout(self.ctrl_frame)
-        cl.setContentsMargins(8, 4, 8, 4)
-        cl.setSpacing(4)
+        cl.setContentsMargins(6, 3, 6, 3)
+        cl.setSpacing(3)
 
         self.btn_zoom_in = QPushButton("-")
         self.btn_zoom_out = QPushButton("+")
-        self.btn_mode = QPushButton("[M]")
-        self.btn_theme = QPushButton("[T]")
-        self.btn_labels = QPushButton("[L]")
-        self.btn_units = QPushButton("[U]")
-        self.btn_gps = QPushButton("[G] GPS")
+        self.btn_mode = QPushButton("M")
+        self.btn_theme = QPushButton("T")
+        self.btn_labels = QPushButton("L")
+        self.btn_units = QPushButton("U")
+        self.btn_weather = QPushButton("W:WX")
+        self.btn_gps = QPushButton("G:GPS")
         self.btn_cfg = QPushButton("[C]")
 
         self.btn_zoom_in.clicked.connect(lambda: self._step_range(-1))
@@ -1854,19 +2193,42 @@ class MainWindow(QMainWindow):
         self.btn_theme.clicked.connect(self._cycle_theme)
         self.btn_labels.clicked.connect(self._cycle_label_mode)
         self.btn_units.clicked.connect(self._toggle_units)
+        self.btn_weather.clicked.connect(self._toggle_weather)
         self.btn_gps.clicked.connect(self._trigger_gps)
         self.btn_cfg.clicked.connect(self._open_config)
 
         for btn in (
             self.btn_zoom_in, self.btn_zoom_out, self.btn_mode, self.btn_theme,
-            self.btn_labels, self.btn_units, self.btn_gps, self.btn_cfg,
+            self.btn_labels, self.btn_units, self.btn_weather, self.btn_gps, self.btn_cfg,
         ):
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             cl.addWidget(btn)
         sb.addWidget(self.ctrl_frame)
 
+        # Toggleable Airport Weather (METAR) Strip
+        self.weather_frame = QFrame()
+        wl = QVBoxLayout(self.weather_frame)
+        wl.setContentsMargins(10, 4, 10, 4)
+        wl.setSpacing(1)
+        wx_top = QHBoxLayout()
+        wx_top.setSpacing(6)
+        self.lbl_wx_main = QLabel("")
+        self.lbl_wx_main.setObjectName("wxMain")
+        self.lbl_wx_right = QLabel("")
+        self.lbl_wx_right.setObjectName("wxMain")
+        self.lbl_wx_right.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        wx_top.addWidget(self.lbl_wx_main, stretch=1)
+        wx_top.addWidget(self.lbl_wx_right)
+        self.lbl_wx_raw = QLabel("")
+        self.lbl_wx_raw.setObjectName("wxRaw")
+        wl.addLayout(wx_top)
+        wl.addWidget(self.lbl_wx_raw)
+        sb.addWidget(self.weather_frame)
+
         self.lbl_notice = QLabel("")
-        self.lbl_notice.setContentsMargins(12, 4, 12, 4)
+        self.lbl_notice.setContentsMargins(10, 3, 10, 3)
         self.lbl_notice.setVisible(False)
         sb.addWidget(self.lbl_notice)
 
@@ -1879,18 +2241,16 @@ class MainWindow(QMainWindow):
         self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         hdr = self.table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for col, width in ((1, 86), (2, 66), (3, 66), (4, 62), (5, 58)):
+        for col in (1, 2, 3, 4, 5):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Fixed)
-            self.table.setColumnWidth(col, width)
         hdr.sectionClicked.connect(self._on_header_clicked)
         self.table.cellClicked.connect(self._on_row_clicked)
         sb.addWidget(self.table, stretch=1)
 
         self.detail_frame = QFrame()
-        self.detail_frame.setFixedHeight(238)
         dl = QVBoxLayout(self.detail_frame)
-        dl.setContentsMargins(14, 10, 14, 8)
-        dl.setSpacing(6)
+        dl.setContentsMargins(12, 8, 12, 6)
+        dl.setSpacing(4)
 
         hdr_row = QHBoxLayout()
         self.lbl_det_title = QLabel()
@@ -1898,13 +2258,13 @@ class MainWindow(QMainWindow):
         self.lbl_det_squawk.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
-        hdr_row.addWidget(self.lbl_det_title)
+        hdr_row.addWidget(self.lbl_det_title, stretch=1)
         hdr_row.addWidget(self.lbl_det_squawk)
         dl.addLayout(hdr_row)
 
         grid = QGridLayout()
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(8)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(6)
         self.det_captions: Dict[str, QLabel] = {}
         self.det_fields: Dict[str, QLabel] = {}
         specs = [
@@ -1913,7 +2273,7 @@ class MainWindow(QMainWindow):
         ]
         for key, r, c in specs:
             box = QVBoxLayout()
-            box.setSpacing(1)
+            box.setSpacing(0)
             cap = QLabel("")
             cap.setObjectName("detCaption")
             val = QLabel("—")
@@ -1934,26 +2294,61 @@ class MainWindow(QMainWindow):
 
     def _apply_theme(self) -> None:
         t = THEMES.get(self.cfg["theme"], THEMES["atc-green"])
+        pt = self._font_offset()
+        base_pt = 9 + pt
+        btn_pt = 8 + min(3, pt)
+        tbl_pt = 9.5 + pt
+        hdr_pt = 8.5 + min(3, pt)
+        cap_pt = 7.5 + min(2.5, pt)
+        val_pt = 10.5 + min(3.5, pt)
+        key_pt = 7.5 + min(2.5, pt)
+        wx_pt = 8.5 + min(3, pt)
+        wx_raw_pt = 7.5 + min(2.5, pt)
+
+        self.status_bar_frame.setFixedHeight(40 + pt * 2)
+        self.ctrl_frame.setFixedHeight(36 + pt * 2)
+        self.detail_frame.setFixedHeight(224 + pt * 11)
+
+        # Scale fixed table column widths cleanly for +0..+4pt (total <= 385px, leaving >=185px for Callsign)
+        col_widths = (
+            (1, 82 + pt * 4),
+            (2, 60 + pt * 4),
+            (3, 62 + pt * 4),
+            (4, 56 + pt * 3),
+            (5, 48 + pt * 3),
+        )
+        for col, width in col_widths:
+            self.table.setColumnWidth(col, width)
+
         self.scope.theme = t
+        self.scope.font_size_offset = pt
         self.scope.update()
+
         self.setStyleSheet(
             f"""
             QMainWindow, QWidget {{
                 background-color: {t['bg_panel']};
                 color: {t['text_primary']};
                 font-family: "DejaVu Sans Mono", "JetBrains Mono", "Liberation Mono", monospace;
-                font-size: 12px;
+                font-size: {base_pt}pt;
             }}
             QFrame {{ border: none; }}
             QPushButton {{
                 background-color: {t['bg_panel_alt']};
                 color: {t['text_secondary']};
                 border: 1px solid {t['border']};
-                padding: 3px 6px;
-                font-size: 11px;
+                padding: 2px 4px;
+                font-size: {btn_pt}pt;
                 font-weight: 600;
             }}
             QPushButton:hover {{ border-color: {t['accent']}; color: {t['text_primary']}; }}
+            QLineEdit, QComboBox, QSpinBox, QListWidget {{
+                background-color: {t['bg_canvas']};
+                color: {t['text_primary']};
+                border: 1px solid {t['border']};
+                padding: 3px 6px;
+                font-size: {max(9, base_pt - 1)}pt;
+            }}
             QTableWidget {{
                 background-color: {t['bg_panel']};
                 color: {t['text_primary']};
@@ -1961,23 +2356,28 @@ class MainWindow(QMainWindow):
                 selection-color: {t['text_primary']};
                 border-top: 1px solid {t['border']};
                 border-bottom: 1px solid {t['border_strong']};
-                font-size: 12.5px;
+                font-size: {tbl_pt}pt;
             }}
             QHeaderView::section {{
                 background-color: {t['bg_panel_alt']};
                 color: {t['text_muted']};
                 border: none;
                 border-bottom: 1px solid {t['border']};
-                padding: 5px 4px;
-                font-size: 11px;
+                padding: 4px 3px;
+                font-size: {hdr_pt}pt;
                 font-weight: 700;
             }}
-            QLabel#detCaption {{ color: {t['text_muted']}; font-size: 10px; }}
-            QLabel#detValue {{ color: {t['text_primary']}; font-size: 13.5px; font-weight: 700; }}
-            QLabel#keyHint {{ color: {t['text_muted']}; font-size: 10.5px; border-top: 1px solid {t['border']}; padding-top: 5px; }}
+            QLabel#wxMain {{ color: {t['text_primary']}; font-size: {wx_pt}pt; }}
+            QLabel#wxRaw {{ color: {t['text_muted']}; font-size: {wx_raw_pt}pt; }}
+            QLabel#detCaption {{ color: {t['text_muted']}; font-size: {cap_pt}pt; }}
+            QLabel#detValue {{ color: {t['text_primary']}; font-size: {val_pt}pt; font-weight: 700; }}
+            QLabel#keyHint {{ color: {t['text_muted']}; font-size: {key_pt}pt; border-top: 1px solid {t['border']}; padding-top: 4px; }}
             """
         )
         self.status_bar_frame.setStyleSheet(
+            f"background-color: {t['bg_panel_alt']}; border-bottom: 1px solid {t['border']};"
+        )
+        self.weather_frame.setStyleSheet(
             f"background-color: {t['bg_panel_alt']}; border-bottom: 1px solid {t['border']};"
         )
         self.detail_frame.setStyleSheet(
@@ -1986,6 +2386,7 @@ class MainWindow(QMainWindow):
         self.lbl_notice.setStyleSheet(
             f"background-color: {t['bg_panel_alt']}; color: {t['alt_low']}; border-bottom: 1px solid {t['border']};"
         )
+        self._refresh_weather_bar()
         self._refresh_header_labels()
 
     def _sync_scope_settings(self) -> None:
@@ -1993,6 +2394,7 @@ class MainWindow(QMainWindow):
         self.scope.language = str(self.cfg.get("language", "en"))
         self.scope.label_mode = str(self.cfg["label_mode"])
         self.scope.units = str(self.cfg["units"])
+        self.scope.font_size_offset = self._font_offset()
         self.scope.center_lat = float(self.cfg["center_lat"])
         self.scope.center_lon = float(self.cfg["center_lon"])
         self.scope.center_label = str(self.cfg["center_label"])
@@ -2001,6 +2403,7 @@ class MainWindow(QMainWindow):
         self.scope.show_sweep = bool(self.cfg["show_sweep"])
         self.scope.airports = list(self.cfg.get("airports", default_airports()))
         self.scope.update()
+        self._refresh_weather_bar()
         self._refresh_header_labels()
 
     def _apply_mode_hooks(self) -> None:
@@ -2033,6 +2436,84 @@ class MainWindow(QMainWindow):
         self.status_notice = text
         self.lbl_notice.setText(text)
         self.lbl_notice.setVisible(bool(text))
+
+    def _poll_weather(self) -> None:
+        if not self.cfg.get("show_weather", True):
+            self.weather_frame.setVisible(False)
+            return
+        icao = resolve_weather_icao(self.cfg)
+        self.weather_loading = True
+        self._refresh_weather_bar()
+        threading.Thread(
+            target=lambda: self.signals.weather_ready.emit(fetch_airport_metar(icao)),
+            daemon=True,
+        ).start()
+
+    def _on_weather_ready(self, data: Optional[Dict[str, Any]]) -> None:
+        self.weather_loading = False
+        if data:
+            self.weather_data = data
+        self._refresh_weather_bar()
+
+    def _refresh_weather_bar(self) -> None:
+        show_wx = bool(self.cfg.get("show_weather", True))
+        self.weather_frame.setVisible(show_wx)
+        if not show_wx:
+            return
+        t = THEMES.get(self.cfg["theme"], THEMES["atc-green"])
+        s = self._tr()
+        wx = self.weather_data
+        if not wx:
+            self.lbl_wx_main.setText(s["wx_loading"] if self.weather_loading else s["wx_unavailable"])
+            self.lbl_wx_right.setText(resolve_weather_icao(self.cfg))
+            self.lbl_wx_raw.setText("")
+            return
+
+        cat = str(wx.get("flight_category") or "VFR").upper()
+        cat_col = {
+            "VFR": t["accent"],
+            "MVFR": t["alt_high"],
+            "IFR": t["alt_low"],
+            "LIFR": t["alert"],
+        }.get(cat, t["text_secondary"])
+
+        metric = self.cfg.get("units") == "metric"
+        wspd = wx.get("wind_kt")
+        wdir = wx.get("wind_dir")
+        wgst = wx.get("wind_gust_kt")
+        if wspd is None:
+            wind_s = "WIND —"
+        elif wspd == 0:
+            wind_s = "CALM"
+        else:
+            d_s = "VRB" if wdir == "VRB" else (f"{int(wdir):03d}°" if isinstance(wdir, (int, float)) else "—")
+            if metric:
+                sp = int(round(wspd * KT_TO_KMH))
+                gs = f"G{int(round(wgst * KT_TO_KMH))}" if wgst else ""
+                wind_s = f"{d_s} {sp}{gs}km/h"
+            else:
+                gs = f"G{int(wgst)}" if wgst else ""
+                wind_s = f"{d_s} {int(wspd)}{gs}kt"
+
+        tc = wx.get("temp_c")
+        dc = wx.get("dewpoint_c")
+        temp_s = f"{tc}°/{dc}°C" if (tc is not None and dc is not None) else (f"{tc}°C" if tc is not None else "")
+        qnh = wx.get("qnh_hpa")
+        qnh_s = f"Q{qnh}" if qnh else ""
+        sky_s = str(wx.get("sky") or "")
+
+        self.lbl_wx_main.setText(
+            f"<b style='color:{t['accent']}'>{wx['icao']}</b> "
+            f"<b style='color:{cat_col}'>[{cat}]</b> "
+            f"{wind_s}  <span style='color:{t['text_secondary']}'>{temp_s}</span>"
+        )
+        self.lbl_wx_right.setText(
+            f"<span style='color:{t['text_secondary']}'>{qnh_s} {sky_s}</span>".strip()
+        )
+        raw_txt = str(wx.get("raw") or "")
+        if len(raw_txt) > 64:
+            raw_txt = raw_txt[:63] + "…"
+        self.lbl_wx_raw.setText(raw_txt)
 
     def _on_fast_tick(self) -> None:
         mode = self.cfg["mode"]
@@ -2153,7 +2634,11 @@ class MainWindow(QMainWindow):
     def _refresh_header_labels(self) -> None:
         t = THEMES.get(self.cfg["theme"], THEMES["atc-green"])
         s = self._tr()
+        pt = self._font_offset()
+        compact = pt >= 2
         mode_map = {"online": s["mode_online"], "local": s["mode_local"], "demo": s["mode_demo"]}
+        mode_short = {"online": "ONL", "local": "LOC", "demo": "DMO"}[self.cfg["mode"]]
+        theme_short = {"atc-green": "GRN", "amber": "AMB", "night-dark": "NGT"}.get(self.cfg["theme"], "GRN")
         rng = self.cfg["range_nm"]
         rng_s = (
             f"{int(round(rng * NM_TO_KM))} km"
@@ -2161,17 +2646,40 @@ class MainWindow(QMainWindow):
             else f"{rng} NM"
         )
         self.lbl_status_left.setText(
-            f"<b style='color:{t['accent']}'>{mode_map[self.cfg['mode']]}</b> · {rng_s} · {len(self.aircraft_visible)}/{len(self.aircraft_all)} ACFT"
+            f"<b style='color:{t['accent']}'>{mode_map[self.cfg['mode']]}</b> · {rng_s} · {len(self.aircraft_visible)}/{len(self.aircraft_all)}"
         )
         loc_s = "GPS FIX" if self.gps_active else self.cfg["center_label"]
         sdr_s = s["sdr_on"] if self.sdr_rail_on else s["sdr_off"]
         self.lbl_status_right.setText(f"{loc_s} · {sdr_s}")
 
-        self.btn_mode.setText(f"[M] {mode_map[self.cfg['mode']]}")
-        self.btn_theme.setText(f"[T] {t['short']}")
         lbl_map = {"full": s["lbl_full"], "callsign": s["lbl_call"], "trails": s["lbl_trails"], "minimal": s["lbl_min"]}
-        self.btn_labels.setText(f"[L] {lbl_map[self.cfg['label_mode']]}")
-        self.btn_units.setText("[U] km" if self.cfg["units"] == "metric" else "[U] NM")
+        if compact:
+            self.btn_mode.setText(f"M:{mode_short}")
+            self.btn_theme.setText(f"T:{theme_short}")
+            self.btn_labels.setText(f"L:{lbl_map[self.cfg['label_mode']][:3]}")
+            self.btn_units.setText("U:km" if self.cfg["units"] == "metric" else "U:NM")
+            self.btn_weather.setText("W:WX")
+            self.btn_gps.setText("G:GPS")
+        else:
+            self.btn_mode.setText(f"[M] {mode_map[self.cfg['mode']]}")
+            self.btn_theme.setText(f"[T] {theme_short}")
+            self.btn_labels.setText(f"[L] {lbl_map[self.cfg['label_mode']]}")
+            self.btn_units.setText("[U] km" if self.cfg["units"] == "metric" else "[U] NM")
+            self.btn_weather.setText("[W] WX")
+            self.btn_gps.setText("[G] GPS")
+
+        wx_on = bool(self.cfg.get("show_weather", True))
+        self.btn_weather.setStyleSheet(
+            f"background-color:{t['bg_selected']};color:{t['accent']};border:1px solid {t['accent']};"
+            if wx_on
+            else ""
+        )
+        self.btn_units.setStyleSheet(
+            f"background-color:{t['bg_selected']};color:{t['accent']};border:1px solid {t['accent']};"
+            if self.cfg["units"] == "metric"
+            else ""
+        )
+
         self.table.setHorizontalHeaderLabels(
             [
                 "CALLSIGN",
@@ -2212,17 +2720,24 @@ class MainWindow(QMainWindow):
 
         self._populate_table()
         self._refresh_detail_panel()
+        self._refresh_weather_bar()
         self._refresh_header_labels()
 
     def _populate_table(self) -> None:
         t = THEMES.get(self.cfg["theme"], THEMES["atc-green"])
         metric = self.cfg["units"] == "metric"
+        pt = self._font_offset()
+        row_h = 24 + pt * 3
         self.table.setRowCount(len(self.aircraft_visible))
         sel_row = -1
         for row, ac in enumerate(self.aircraft_visible):
             if ac.icao == self.selected_icao:
                 sel_row = row
-            cs_txt = f"{ac.callsign or ac.icao} {ac.aircraft_type}".strip()
+            cs_txt = (
+                (ac.callsign or ac.icao)
+                if pt >= 4
+                else f"{ac.callsign or ac.icao} {ac.aircraft_type}".strip()
+            )
             if metric:
                 alt_txt = f"{int(round(ac.alt_ft * FT_TO_M))}m"
                 spd_txt = f"{int(round(ac.speed_kt * KT_TO_KMH))}"
@@ -2257,13 +2772,15 @@ class MainWindow(QMainWindow):
                     )
                     item.setForeground(QColor(c))
                 self.table.setItem(row, col, item)
-            self.table.setRowHeight(row, 26)
+            self.table.setRowHeight(row, row_h)
         if sel_row >= 0:
             self.table.selectRow(sel_row)
 
     def _refresh_detail_panel(self) -> None:
         t = THEMES.get(self.cfg["theme"], THEMES["atc-green"])
         s = self._tr()
+        pt = self._font_offset()
+        title_pt = 12.5 + min(3.5, pt)
         ac = next((a for a in self.aircraft_visible if a.icao == self.selected_icao), None)
         if not ac:
             self.lbl_det_title.setText(s["no_target"])
@@ -2274,8 +2791,8 @@ class MainWindow(QMainWindow):
 
         extra = " · ".join(x for x in (ac.aircraft_type, ac.registration) if x)
         self.lbl_det_title.setText(
-            f"<b style='font-size:17px;color:{t['accent']}'>{ac.callsign or ac.icao}</b>  "
-            f"<span style='color:{t['text_secondary']}'>ICAO {ac.icao}</span>"
+            f"<b style='font-size:{title_pt}pt;color:{t['accent']}'>{ac.callsign or ac.icao}</b>  "
+            f"<span style='color:{t['text_secondary']}'>{ac.icao}</span>"
             + (f"  <span style='color:{t['text_muted']}'>{extra}</span>" if extra else "")
         )
         emg = ac.squawk in ("7700", "7600", "7500")
@@ -2290,6 +2807,7 @@ class MainWindow(QMainWindow):
             self.det_fields["alt"].setText(f"{int(round(ac.alt_ft * FT_TO_M))} m")
             self.det_fields["spd"].setText(f"{int(round(ac.speed_kt * KT_TO_KMH))} km/h")
             self.det_fields["dist"].setText(f"{ac.distance_nm * NM_TO_KM:.1f} km")
+            self.det_fields["vr"].setText(f"{ac.vertical_rate_fpm * FPM_TO_MS:+.1f} m/s")
         else:
             alt_s = (
                 f"FL{int(round(ac.alt_ft / 100)):03d}"
@@ -2299,9 +2817,9 @@ class MainWindow(QMainWindow):
             self.det_fields["alt"].setText(alt_s)
             self.det_fields["spd"].setText(f"{int(round(ac.speed_kt))} kt")
             self.det_fields["dist"].setText(f"{ac.distance_nm:.1f} NM")
+            self.det_fields["vr"].setText(f"{ac.vertical_rate_fpm:+d} fpm")
 
         self.det_fields["hdg"].setText(f"{int(round(ac.heading_deg)):03d}°")
-        self.det_fields["vr"].setText(f"{ac.vertical_rate_fpm:+d} fpm")
         self.det_fields["brg"].setText(f"{int(round(ac.bearing_deg)):03d}°")
         src_extra = f"{ac.rssi_db:.1f} dBFS" if ac.rssi_db is not None else ac.source
         self.det_fields["pos"].setText(
@@ -2369,6 +2887,14 @@ class MainWindow(QMainWindow):
         self._sync_scope_settings()
         self._refresh_views()
 
+    def _toggle_weather(self) -> None:
+        self.cfg["show_weather"] = not bool(self.cfg.get("show_weather", True))
+        save_config(self.cfg)
+        self._refresh_weather_bar()
+        self._refresh_header_labels()
+        if self.cfg["show_weather"]:
+            self._poll_weather()
+
     def _cycle_sort(self) -> None:
         order = ["distance", "altitude", "speed", "callsign"]
         nxt = order[(order.index(self.sort_key) + 1) % len(order)]
@@ -2396,22 +2922,30 @@ class MainWindow(QMainWindow):
             if self.cfg["mode"] == "demo":
                 self.demo.reset(lat, lon)
             self._poll_data()
+            self._poll_weather()
         self._set_notice(msg)
 
     def _open_config(self) -> None:
-        dlg = ConfigDialog(self.cfg, self)
+        dlg = ConfigDialog(
+            self.cfg,
+            web_ui_status=self.web_ui.status,
+            web_ui_url=self.web_ui.primary_url,
+            parent=self,
+        )
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.cfg = dlg.result_config()
             self.gps_active = False
             save_config(self.cfg)
             self.poll_timer.setInterval(int(self.cfg["poll_interval_sec"]) * 1000)
             self.beast.update_reference(self.cfg["center_lat"], self.cfg["center_lon"])
+            self._apply_theme()
             self._sync_scope_settings()
             self._sync_web_ui()
             self._apply_mode_hooks()
             if self.cfg["mode"] == "demo":
                 self.demo.reset(self.cfg["center_lat"], self.cfg["center_lon"])
             self._poll_data()
+            self._poll_weather()
             self._refresh_views()
 
     def _step_selection(self, delta: int) -> None:
@@ -2439,6 +2973,8 @@ class MainWindow(QMainWindow):
             self._cycle_label_mode()
         elif key == Qt.Key.Key_U:
             self._toggle_units()
+        elif key == Qt.Key.Key_W:
+            self._toggle_weather()
         elif key == Qt.Key.Key_S:
             self._cycle_sort()
         elif key == Qt.Key.Key_G:
