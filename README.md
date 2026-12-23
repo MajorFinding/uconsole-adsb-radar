@@ -2,6 +2,8 @@
 
 Standalone PyQt6 ATC radar application for the **ClockworkPi uConsole** with **Raspberry Pi CM5 Lite** and **Hacker Gadgets AIO v2** expansion board — inspired by [Alex-developer/ADSB-Radar](https://github.com/Alex-developer/ADSB-Radar).
 
+Support my work here: https://linktr.ee/majorfinding
+
 - **Repository:** https://github.com/MajorFinding/uconsole-adsb-radar
 - **Target Hardware:** ClockworkPi uConsole + Raspberry Pi CM5 Lite (ARM64, 5" `1280×720` non-touch display, thumb keyboard + optical trackball)
 - **Target OS:** Parrot Security OS 7.5 (`echo`, LXQt/X11, ARM64) and Debian 13 (`trixie`, ARM64)
