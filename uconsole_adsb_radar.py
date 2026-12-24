@@ -148,37 +148,38 @@ def open_url_in_browser(url: str) -> None:
 
 def default_airports() -> List[Dict[str, Any]]:
     raw = [
-        ("EDDF", "Frankfurt am Main", 50.0379, 8.5622, [(69.0, 2.16), (179.0, 2.16)]),
-        ("LOWW", "Wien-Schwechat", 48.1103, 16.5697, [(113.0, 1.89), (162.0, 1.94)]),
-        ("LSZH", "Zurich-Kloten", 47.4647, 8.5492, [(136.0, 1.78), (155.0, 2.00)]),
-        ("EDDM", "Munich", 48.3538, 11.7861, [(81.0, 2.16)]),
-        ("EDDH", "Hamburg", 53.6304, 9.9882, [(49.0, 1.75), (150.0, 1.98)]),
-        ("EGLL", "London Heathrow", 51.4700, -0.4543, [(90.0, 2.10)]),
-        ("KJFK", "New York JFK", 40.6413, -73.7781, [(44.0, 1.99), (134.0, 2.40)]),
-        ("EDDK", "Cologne/Bonn", 50.8659, 7.1427, [(138.0, 2.06)]),
-        ("EDDL", "Dusseldorf", 51.2895, 6.7668, [(52.0, 1.62)]),
-        ("EDDS", "Stuttgart", 48.6899, 9.2219, [(72.0, 1.81)]),
-        ("EDDN", "Nuremberg", 49.4987, 11.0669, [(98.0, 1.46)]),
-        ("EDDB", "Berlin BER", 52.3667, 13.5033, [(68.0, 1.94)]),
-        ("ELLX", "Luxembourg", 49.6233, 6.2044, [(59.0, 2.16)]),
-        ("LFSB", "Basel", 47.5900, 7.5299, [(154.0, 2.10)]),
-        ("LOWS", "Salzburg", 47.7933, 13.0043, [(155.0, 1.48)]),
-        ("LOWL", "Linz", 48.2332, 14.1875, [(82.0, 1.62)]),
-        ("LOWG", "Graz", 46.9911, 15.4396, [(168.0, 1.62)]),
-        ("LZIB", "Bratislava", 48.1702, 17.2127, [(130.0, 1.72)]),
-        ("LKPR", "Prague", 50.1008, 14.2600, [(62.0, 2.00)]),
-        ("EGKK", "London Gatwick", 51.1537, -0.1821, [(80.0, 1.79)]),
-        ("KEWR", "Newark", 40.6895, -74.1745, [(39.0, 1.65)]),
+        ("EDDF", "FRA", "Frankfurt am Main", 50.0379, 8.5622, [(69.0, 2.16), (179.0, 2.16)]),
+        ("LOWW", "VIE", "Wien-Schwechat", 48.1103, 16.5697, [(113.0, 1.89), (162.0, 1.94)]),
+        ("LSZH", "ZRH", "Zurich-Kloten", 47.4647, 8.5492, [(136.0, 1.78), (155.0, 2.00)]),
+        ("EDDM", "MUC", "Munich", 48.3538, 11.7861, [(81.0, 2.16)]),
+        ("EDDH", "HAM", "Hamburg", 53.6304, 9.9882, [(49.0, 1.75), (150.0, 1.98)]),
+        ("EGLL", "LHR", "London Heathrow", 51.4700, -0.4543, [(90.0, 2.10)]),
+        ("KJFK", "JFK", "New York JFK", 40.6413, -73.7781, [(44.0, 1.99), (134.0, 2.40)]),
+        ("EDDK", "CGN", "Cologne/Bonn", 50.8659, 7.1427, [(138.0, 2.06)]),
+        ("EDDL", "DUS", "Dusseldorf", 51.2895, 6.7668, [(52.0, 1.62)]),
+        ("EDDS", "STR", "Stuttgart", 48.6899, 9.2219, [(72.0, 1.81)]),
+        ("EDDN", "NUE", "Nuremberg", 49.4987, 11.0669, [(98.0, 1.46)]),
+        ("EDDB", "BER", "Berlin BER", 52.3667, 13.5033, [(68.0, 1.94)]),
+        ("ELLX", "LUX", "Luxembourg", 49.6233, 6.2044, [(59.0, 2.16)]),
+        ("LFSB", "BSL", "Basel", 47.5900, 7.5299, [(154.0, 2.10)]),
+        ("LOWS", "SZG", "Salzburg", 47.7933, 13.0043, [(155.0, 1.48)]),
+        ("LOWL", "LNZ", "Linz", 48.2332, 14.1875, [(82.0, 1.62)]),
+        ("LOWG", "GRZ", "Graz", 46.9911, 15.4396, [(168.0, 1.62)]),
+        ("LZIB", "BTS", "Bratislava", 48.1702, 17.2127, [(130.0, 1.72)]),
+        ("LKPR", "PRG", "Prague", 50.1008, 14.2600, [(62.0, 2.00)]),
+        ("EGKK", "LGW", "London Gatwick", 51.1537, -0.1821, [(80.0, 1.79)]),
+        ("KEWR", "EWR", "Newark", 40.6895, -74.1745, [(39.0, 1.65)]),
     ]
     return [
         {
+            "iata": iata,
             "icao": icao,
             "name": name,
             "lat": lat,
             "lon": lon,
             "runways": [{"heading_deg": h, "length_nm": l} for h, l in rwys],
         }
-        for icao, name, lat, lon, rwys in raw
+        for icao, iata, name, lat, lon, rwys in raw
     ]
 
 
@@ -457,6 +458,35 @@ def default_config() -> Dict[str, Any]:
     }
 
 
+def _lookup_known_iata(icao: str) -> str:
+    code = icao.strip().upper()
+    if not code:
+        return ""
+    for a in default_airports():
+        if a["icao"] == code and a.get("iata"):
+            return str(a["iata"])
+    cat = globals().get("BUILTIN_AIRPORT_CATALOG") or []
+    for row in cat:
+        if row[0] == code and row[1]:
+            return str(row[1])
+    return ""
+
+
+def format_airport_display_code(label_or_icao: str, airports: Optional[List[Dict[str, Any]]] = None) -> str:
+    raw = str(label_or_icao or "").strip()
+    if not raw or "/" in raw:
+        return raw
+    upper = raw.upper()
+    if airports:
+        for a in airports:
+            if str(a.get("icao") or "").strip().upper() == upper:
+                iata = str(a.get("iata") or "").strip().upper()
+                if iata:
+                    return f"{iata}/{upper}"
+    known = _lookup_known_iata(upper)
+    return f"{known}/{upper}" if known else raw
+
+
 def sanitize_airports(raw_list: Any) -> List[Dict[str, Any]]:
     if not isinstance(raw_list, list):
         return default_airports()
@@ -467,6 +497,8 @@ def sanitize_airports(raw_list: Any) -> List[Dict[str, Any]]:
         icao = str(item.get("icao", "")).strip().upper()[:6]
         if not icao:
             continue
+        iata_raw = re.sub(r"[^A-Z0-9]", "", str(item.get("iata", "")).strip().upper())[:4]
+        iata = iata_raw or _lookup_known_iata(icao)
         try:
             lat = float(item.get("lat"))
             lon = float(item.get("lon"))
@@ -489,6 +521,7 @@ def sanitize_airports(raw_list: Any) -> List[Dict[str, Any]]:
             rwys = [{"heading_deg": 90.0, "length_nm": 1.8}]
         cleaned.append(
             {
+                "iata": iata,
                 "icao": icao,
                 "name": str(item.get("name") or icao).strip()[:40],
                 "lat": lat,
@@ -923,8 +956,30 @@ class TileProvider:
         return data
 
 
+def _lookup_airport_city_fallback(icao_code: str) -> str:
+    code = icao_code.strip().upper()
+    if not code:
+        return ""
+    for row in BUILTIN_AIRPORT_CATALOG:
+        if row[0] == code:
+            city = str(row[3] or "").split()[0].strip()
+            return city or str(row[2] or "").strip()
+    try:
+        adata = fetch_json_url(
+            f"https://hexdb.io/api/v1/airport/icao/{urllib.parse.quote(code)}",
+            timeout=3.0,
+        )
+        if isinstance(adata, dict):
+            apt = str(adata.get("airport") or "").strip()
+            reg = str(adata.get("region_name") or "").strip()
+            return apt or reg
+    except Exception:
+        pass
+    return ""
+
+
 def fetch_aircraft_details(ac: Aircraft) -> Dict[str, Any]:
-    """Queries official Planespotters.net Public Photo API + hexdb.io metadata (RAM only)."""
+    """Queries official Planespotters.net Public Photo API + adsbdb.com / hexdb.io metadata (RAM only)."""
     icao = ac.icao.strip().upper()
     out: Dict[str, Any] = {
         "icao": icao,
@@ -933,6 +988,9 @@ def fetch_aircraft_details(ac: Aircraft) -> Dict[str, Any]:
         "operator": "",
         "manufacturer": "",
         "route": "",
+        "route_icao": "",
+        "route_iata": "",
+        "route_cities": "",
         "photo_bytes": None,
         "photographer": "",
         "photo_link": f"https://www.planespotters.net/hex/{icao.lower()}",
@@ -989,17 +1047,69 @@ def fetch_aircraft_details(ac: Aircraft) -> Dict[str, Any]:
     except Exception:
         pass
 
-    # 3. hexdb.io callsign route
-    if ac.callsign and len(ac.callsign) >= 4:
+    # 3. Callsign route: primary adsbdb.com (ICAO + IATA + Cities in one call), fallback hexdb.io
+    cs_clean = ac.callsign.strip().upper()
+    if cs_clean and len(cs_clean) >= 4:
         try:
-            rdata = fetch_json_url(
-                f"https://hexdb.io/api/v1/route/icao/{urllib.parse.quote(ac.callsign.strip().upper())}",
-                timeout=4.0,
+            adata = fetch_json_url(
+                f"https://api.adsbdb.com/v0/callsign/{urllib.parse.quote(cs_clean)}",
+                timeout=4.5,
             )
-            if isinstance(rdata, dict) and rdata.get("route"):
-                out["route"] = str(rdata["route"])
+            fr = (adata.get("response") or {}).get("flightroute") if isinstance(adata, dict) else None
+            if isinstance(fr, dict):
+                orig = fr.get("origin") if isinstance(fr.get("origin"), dict) else {}
+                dest = fr.get("destination") if isinstance(fr.get("destination"), dict) else {}
+                o_icao = str(orig.get("icao_code") or "").strip().upper()
+                d_icao = str(dest.get("icao_code") or "").strip().upper()
+                o_iata = str(orig.get("iata_code") or "").strip().upper()
+                d_iata = str(dest.get("iata_code") or "").strip().upper()
+                o_city = str(orig.get("municipality") or orig.get("name") or "").strip()
+                d_city = str(dest.get("municipality") or dest.get("name") or "").strip()
+                if o_icao and d_icao:
+                    out["route_icao"] = f"{o_icao} → {d_icao}"
+                    out["route"] = out["route_icao"]
+                if o_iata and d_iata:
+                    out["route_iata"] = f"{o_iata} → {d_iata}"
+                if o_city and d_city:
+                    out["route_cities"] = f"{o_city} → {d_city}"
+                airline = fr.get("airline") if isinstance(fr.get("airline"), dict) else {}
+                if not out["operator"] and airline.get("name"):
+                    out["operator"] = str(airline["name"]).strip()
         except Exception:
             pass
+
+        if not out["route_icao"]:
+            try:
+                rdata = fetch_json_url(
+                    f"https://hexdb.io/api/v1/route/icao/{urllib.parse.quote(cs_clean)}",
+                    timeout=4.0,
+                )
+                if isinstance(rdata, dict) and rdata.get("route"):
+                    parts = [p.strip().upper() for p in str(rdata["route"]).split("-") if p.strip()]
+                    if len(parts) >= 2:
+                        out["route_icao"] = " → ".join(parts)
+                        out["route"] = out["route_icao"]
+                        cities = [_lookup_airport_city_fallback(p) for p in parts[:2]]
+                        if all(cities):
+                            out["route_cities"] = " → ".join(cities)
+                    else:
+                        out["route_icao"] = str(rdata["route"]).strip()
+                        out["route"] = out["route_icao"]
+            except Exception:
+                pass
+
+        if out["route_icao"] and not out["route_iata"]:
+            try:
+                idata = fetch_json_url(
+                    f"https://hexdb.io/api/v1/route/iata/{urllib.parse.quote(cs_clean)}",
+                    timeout=3.5,
+                )
+                if isinstance(idata, dict) and idata.get("route"):
+                    iparts = [p.strip().upper() for p in str(idata["route"]).split("-") if p.strip()]
+                    if len(iparts) >= 2:
+                        out["route_iata"] = " → ".join(iparts)
+            except Exception:
+                pass
 
     return out
 
@@ -1203,6 +1313,7 @@ WEB_UI_HTML = r"""<!doctype html>
 
         <h2 style="margin-top:16px;">Manual Add / Edit Airport</h2>
         <div class="grid">
+          <div><label>IATA</label><input id="a_iata" type="text" maxlength="4" placeholder="INN"/></div>
           <div><label>ICAO</label><input id="a_icao" type="text" placeholder="LOWI"/></div>
           <div><label>Name / City</label><input id="a_name" type="text" placeholder="Innsbruck"/></div>
           <div><label>Latitude</label><input id="a_lat" type="text" placeholder="47.2602"/></div>
@@ -1216,7 +1327,7 @@ WEB_UI_HTML = r"""<!doctype html>
         </div>
 
         <table>
-          <thead><tr><th>ICAO</th><th>Name</th><th>Coordinates</th><th>Runways</th><th style="text-align:right">Actions</th></tr></thead>
+          <thead><tr><th>IATA</th><th>ICAO</th><th>Name</th><th>Coordinates</th><th>Runways</th><th style="text-align:right">Actions</th></tr></thead>
           <tbody id="apt_body"></tbody>
         </table>
       </div>
@@ -1451,7 +1562,7 @@ function renderAirports() {
   for (const a of (cfg.airports || [])) {
     const tr = document.createElement('tr');
     const rw = (a.runways || []).map(r => Math.round(r.heading_deg) + '° (' + Number(r.length_nm).toFixed(1) + 'NM)').join(', ');
-    for (const txt of [a.icao, a.name, Number(a.lat).toFixed(4) + ', ' + Number(a.lon).toFixed(4), rw]) {
+    for (const txt of [a.iata || '—', a.icao, a.name, Number(a.lat).toFixed(4) + ', ' + Number(a.lon).toFixed(4), rw]) {
       const td = document.createElement('td'); td.textContent = txt; tr.appendChild(td);
     }
     const tdAct = document.createElement('td');
@@ -1487,12 +1598,12 @@ async function searchAirports() {
     const row = document.createElement('div'); row.className = 'sr-item';
     const info = document.createElement('div');
     const rw = (a.runways || []).map(r => Math.round(r.heading_deg) + '°').join(', ');
-    info.innerHTML = '<b>' + a.icao + (a.iata ? '/' + a.iata : '') + '</b> — ' + a.name +
+    info.innerHTML = '<b>' + (a.iata ? a.iata + '/' : '') + a.icao + '</b> — ' + a.name +
       ' <span style="color:#8fa3bf">(' + (a.city || a.country || '') + ' · RWY ' + rw + ')</span>';
     const acts = document.createElement('div'); acts.style.display='flex'; acts.style.gap='6px';
     const bSave = document.createElement('button'); bSave.type='button'; bSave.className='btn-primary'; bSave.style.padding='4px 10px'; bSave.textContent='Save';
     bSave.onclick = () => {
-      const entry = { icao: a.icao, name: a.name, lat: a.lat, lon: a.lon, runways: a.runways };
+      const entry = { iata: (a.iata || ''), icao: a.icao, name: a.name, lat: a.lat, lon: a.lon, runways: a.runways };
       cfg.airports = [entry, ...(cfg.airports || []).filter(x => x.icao !== a.icao)];
       renderAirports();
       document.getElementById('save_badge').textContent = 'Unsaved';
@@ -1522,6 +1633,7 @@ async function downloadOurAirports() {
 }
 
 function addManualAirport() {
+  const iata = (document.getElementById('a_iata').value || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0,4);
   const icao = document.getElementById('a_icao').value.trim().toUpperCase().slice(0,6);
   const name = document.getElementById('a_name').value.trim() || icao;
   const lat = parseFloat(document.getElementById('a_lat').value);
@@ -1530,7 +1642,7 @@ function addManualAirport() {
   if (!icao || !Number.isFinite(lat) || !Number.isFinite(lon)) return;
   const hdgs = document.getElementById('a_hdg').value.split(/[,\s/]+/).map(Number).filter(Number.isFinite);
   const runways = (hdgs.length ? hdgs : [90]).map(h => ({ heading_deg: ((h % 360) + 360) % 360, length_nm: len }));
-  cfg.airports = [{ icao, name, lat, lon, runways }, ...(cfg.airports || []).filter(x => x.icao !== icao)];
+  cfg.airports = [{ iata, icao, name, lat, lon, runways }, ...(cfg.airports || []).filter(x => x.icao !== icao)];
   renderAirports();
 }
 
@@ -1565,7 +1677,8 @@ async function searchLocAirport() {
   box.style.display = list.length ? 'block' : 'none';
   for (const a of list.slice(0, 12)) {
     const row = document.createElement('div'); row.className = 'sr-item';
-    const lbl = document.createElement('span'); lbl.textContent = a.icao + ' — ' + a.name + (a.city ? ' (' + a.city + ')' : '');
+    const lbl = document.createElement('span');
+    lbl.textContent = (a.iata ? a.iata + '/' : '') + a.icao + ' — ' + a.name + (a.city ? ' (' + a.city + ')' : '');
     const btn = document.createElement('button'); btn.type='button'; btn.className='btn-sec'; btn.textContent='Use';
     btn.onclick = () => {
       document.getElementById('center_label').value = a.icao;
@@ -3344,7 +3457,9 @@ class RadarScopeWidget(QWidget):
                     dx, dy = math.sin(rr) * half_px, -math.cos(rr) * half_px
                     painter.drawLine(QPointF(ax - dx, ay - dy), QPointF(ax + dx, ay + dy))
                 painter.setPen(QPen(QColor(t["airport"]), 1.1))
-                painter.drawText(QPointF(ax + 7, ay - 4), str(apt["icao"]))
+                iata_lbl = str(apt.get("iata") or "").strip()
+                apt_code = f"{iata_lbl}/{apt['icao']}" if iata_lbl else str(apt["icao"])
+                painter.drawText(QPointF(ax + 7, ay - 4), apt_code)
 
         ring_font = QFont("Monospace", hud_pt)
         painter.setFont(ring_font)
@@ -3595,22 +3710,20 @@ class AircraftDetailsDialog(QDialog):
         self.lbl_credit.setStyleSheet(f"color:{theme['text_muted']};font-size:9pt;")
         root.addWidget(self.lbl_credit)
 
-        # Metadata & live telemetry grid
+        # Metadata & live telemetry grid (Squawk removed; dedicated 3-line Route block)
         info_frame = QFrame()
         info_frame.setStyleSheet(
             f"background-color:{theme['bg_panel_alt']};border:1px solid {theme['border']};padding:8px;"
         )
         grid = QGridLayout(info_frame)
         grid.setHorizontalSpacing(14)
-        grid.setVerticalSpacing(6)
+        grid.setVerticalSpacing(8)
         self._info_labels: Dict[str, QLabel] = {}
         fields = [
             ("reg", "Registration", ac.registration or "—"),
             ("type", "Aircraft Type", ac.aircraft_type or "—"),
             ("operator", "Operator / Airline", "—"),
-            ("route", "Route", "—"),
             ("mfr", "Manufacturer", "—"),
-            ("sqk", "Squawk / Source", f"{ac.squawk or '----'} · {ac.source}"),
         ]
         for idx, (key, cap, val) in enumerate(fields):
             r, c = divmod(idx, 2)
@@ -3625,6 +3738,32 @@ class AircraftDetailsDialog(QDialog):
             box.addWidget(v_lbl)
             grid.addLayout(box, r, c)
             self._info_labels[key] = v_lbl
+
+        # Full-width 3-line Route section: ICAO / IATA / Cities
+        route_cap = QLabel("ROUTE (ICAO · IATA · CITIES)")
+        route_cap.setStyleSheet(f"color:{theme['text_muted']};font-size:8pt;border:none;")
+        self.lbl_route_icao = QLabel("—")
+        self.lbl_route_icao.setStyleSheet(
+            f"color:{theme['text_primary']};font-weight:700;font-size:10.5pt;border:none;"
+        )
+        self.lbl_route_iata = QLabel("")
+        self.lbl_route_iata.setStyleSheet(
+            f"color:{theme['accent']};font-weight:700;font-size:10pt;border:none;"
+        )
+        self.lbl_route_iata.setVisible(False)
+        self.lbl_route_cities = QLabel("")
+        self.lbl_route_cities.setStyleSheet(
+            f"color:{theme['text_secondary']};font-weight:500;font-size:9.5pt;border:none;"
+        )
+        self.lbl_route_cities.setWordWrap(True)
+        self.lbl_route_cities.setVisible(False)
+        route_box = QVBoxLayout()
+        route_box.setSpacing(2)
+        route_box.addWidget(route_cap)
+        route_box.addWidget(self.lbl_route_icao)
+        route_box.addWidget(self.lbl_route_iata)
+        route_box.addWidget(self.lbl_route_cities)
+        grid.addLayout(route_box, 2, 0, 1, 2)
         root.addWidget(info_frame)
 
         # Live telemetry footer
@@ -3653,10 +3792,17 @@ class AircraftDetailsDialog(QDialog):
             self._info_labels["type"].setText(str(data["type_full"]))
         if data.get("operator"):
             self._info_labels["operator"].setText(str(data["operator"]))
-        if data.get("route"):
-            self._info_labels["route"].setText(str(data["route"]))
         if data.get("manufacturer"):
             self._info_labels["mfr"].setText(str(data["manufacturer"]))
+
+        r_icao = str(data.get("route_icao") or data.get("route") or "").strip()
+        r_iata = str(data.get("route_iata") or "").strip()
+        r_cities = str(data.get("route_cities") or "").strip()
+        self.lbl_route_icao.setText(r_icao or "—")
+        self.lbl_route_iata.setText(r_iata)
+        self.lbl_route_iata.setVisible(bool(r_iata))
+        self.lbl_route_cities.setText(r_cities)
+        self.lbl_route_cities.setVisible(bool(r_cities))
 
         img_bytes = data.get("photo_bytes")
         if img_bytes:
@@ -3664,7 +3810,7 @@ class AircraftDetailsDialog(QDialog):
             if pix.loadFromData(img_bytes):
                 scaled = pix.scaled(
                     580,
-                    250,
+                    240,
                     Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation,
                 )
@@ -3679,7 +3825,7 @@ class AircraftDetailsDialog(QDialog):
         if photographer:
             self.lbl_credit.setText(f"Photo © {photographer} via Planespotters.net (RAM only)")
         else:
-            self.lbl_credit.setText("Source: Planespotters.net Public Photo API + hexdb.io")
+            self.lbl_credit.setText("Source: Planespotters.net + adsbdb.com + hexdb.io")
 
 
 class ConfigDialog(QDialog):
@@ -3894,6 +4040,9 @@ class ConfigDialog(QDialog):
         v2.addWidget(self.apt_list, stretch=1)
 
         add_grid = QGridLayout()
+        self.a_iata = QLineEdit()
+        self.a_iata.setPlaceholderText("IATA (INN)")
+        self.a_iata.setMaxLength(4)
         self.a_icao = QLineEdit()
         self.a_icao.setPlaceholderText("ICAO (LOWI)")
         self.a_name = QLineEdit()
@@ -3905,18 +4054,20 @@ class ConfigDialog(QDialog):
         self.a_hdg = QLineEdit("90")
         self.a_hdg.setPlaceholderText("78, 160")
         self.a_len = QLineEdit("1.80")
-        add_grid.addWidget(QLabel("ICAO"), 0, 0)
-        add_grid.addWidget(QLabel("Name"), 0, 1)
-        add_grid.addWidget(QLabel("Lat"), 0, 2)
-        add_grid.addWidget(QLabel("Lon"), 0, 3)
-        add_grid.addWidget(QLabel("RWY °"), 0, 4)
-        add_grid.addWidget(QLabel("Len NM"), 0, 5)
-        add_grid.addWidget(self.a_icao, 1, 0)
-        add_grid.addWidget(self.a_name, 1, 1)
-        add_grid.addWidget(self.a_lat, 1, 2)
-        add_grid.addWidget(self.a_lon, 1, 3)
-        add_grid.addWidget(self.a_hdg, 1, 4)
-        add_grid.addWidget(self.a_len, 1, 5)
+        add_grid.addWidget(QLabel("IATA"), 0, 0)
+        add_grid.addWidget(QLabel("ICAO"), 0, 1)
+        add_grid.addWidget(QLabel("Name"), 0, 2)
+        add_grid.addWidget(QLabel("Lat"), 0, 3)
+        add_grid.addWidget(QLabel("Lon"), 0, 4)
+        add_grid.addWidget(QLabel("RWY °"), 0, 5)
+        add_grid.addWidget(QLabel("Len NM"), 0, 6)
+        add_grid.addWidget(self.a_iata, 1, 0)
+        add_grid.addWidget(self.a_icao, 1, 1)
+        add_grid.addWidget(self.a_name, 1, 2)
+        add_grid.addWidget(self.a_lat, 1, 3)
+        add_grid.addWidget(self.a_lon, 1, 4)
+        add_grid.addWidget(self.a_hdg, 1, 5)
+        add_grid.addWidget(self.a_len, 1, 6)
         v2.addLayout(add_grid)
 
         apt_btns = QHBoxLayout()
@@ -4027,8 +4178,8 @@ class ConfigDialog(QDialog):
         for a in results:
             rw = ", ".join(f"{int(round(r['heading_deg']))}°" for r in a.get("runways", []))
             city = a.get("city", "")
-            iata = f"/{a['iata']}" if a.get("iata") else ""
-            txt = f"{a['icao']}{iata} — {a['name']} ({city}) · RWY: {rw}"
+            code = f"{a['iata']}/{a['icao']}" if a.get("iata") else a["icao"]
+            txt = f"{code} — {a['name']} ({city}) · RWY: {rw}"
             item = QListWidgetItem(txt)
             item.setData(Qt.ItemDataRole.UserRole, a)
             self.search_results_list.addItem(item)
@@ -4045,6 +4196,7 @@ class ConfigDialog(QDialog):
         if not isinstance(a, dict):
             return
         entry = {
+            "iata": str(a.get("iata") or "").strip().upper()[:4],
             "icao": a["icao"],
             "name": a["name"],
             "lat": float(a["lat"]),
@@ -4060,14 +4212,17 @@ class ConfigDialog(QDialog):
         self.preset_combo.clear()
         self.preset_combo.addItem("Custom / Keep Current", None)
         for a in self.airports:
-            self.preset_combo.addItem(f"{a['icao']} — {a['name']}", a)
+            iata_s = str(a.get("iata") or "").strip()
+            code = f"{iata_s}/{a['icao']}" if iata_s else a["icao"]
+            self.preset_combo.addItem(f"{code} — {a['name']}", a)
         self.preset_combo.blockSignals(False)
 
     def _refresh_apt_list(self) -> None:
         self.apt_list.clear()
         for a in self.airports:
             rw = ", ".join(f"{int(round(r['heading_deg']))}°" for r in a.get("runways", []))
-            txt = f"{a['icao']:6s} {a['name']:20s} ({a['lat']:.3f}, {a['lon']:.3f}) RWY: {rw}"
+            iata_s = str(a.get("iata") or "").strip() or "—"
+            txt = f"{iata_s:4s} {a['icao']:6s} {a['name']:20s} ({a['lat']:.3f}, {a['lon']:.3f}) RWY: {rw}"
             item = QListWidgetItem(txt)
             item.setData(Qt.ItemDataRole.UserRole, a["icao"])
             self.apt_list.addItem(item)
@@ -4080,9 +4235,12 @@ class ConfigDialog(QDialog):
             self.lon_edit.setText(f"{float(data['lon']):.4f}")
 
     def _add_airport(self) -> None:
+        iata = re.sub(r"[^A-Z0-9]", "", self.a_iata.text().strip().upper())[:4]
         icao = self.a_icao.text().strip().upper()[:6]
         if not icao:
             return
+        if not iata:
+            iata = _lookup_known_iata(icao)
         try:
             lat = float(self.a_lat.text().strip())
             lon = float(self.a_lon.text().strip())
@@ -4106,6 +4264,7 @@ class ConfigDialog(QDialog):
         if not rwys:
             rwys = [{"heading_deg": 90.0, "length_nm": ln}]
         entry = {
+            "iata": iata,
             "icao": icao,
             "name": self.a_name.text().strip() or icao,
             "lat": lat,
@@ -4553,7 +4712,9 @@ class MainWindow(QMainWindow):
         self.scope.font_size_offset = self._font_offset()
         self.scope.center_lat = float(self.cfg["center_lat"])
         self.scope.center_lon = float(self.cfg["center_lon"])
-        self.scope.center_label = str(self.cfg["center_label"])
+        self.scope.center_label = format_airport_display_code(
+            str(self.cfg["center_label"]), self.cfg.get("airports")
+        )
         self.scope.show_airports = bool(self.cfg["show_airports"])
         self.scope.show_coastlines = bool(self.cfg["show_coastlines"])
         self.scope.show_sweep = bool(self.cfg["show_sweep"])
@@ -4637,7 +4798,9 @@ class MainWindow(QMainWindow):
         wx = self.weather_data
         if not wx:
             self.lbl_wx_main.setText(s["wx_loading"] if self.weather_loading else s["wx_unavailable"])
-            self.lbl_wx_right.setText(resolve_weather_icao(self.cfg))
+            self.lbl_wx_right.setText(
+                format_airport_display_code(resolve_weather_icao(self.cfg), self.cfg.get("airports"))
+            )
             self.lbl_wx_raw.setText("")
             return
 
@@ -4673,9 +4836,10 @@ class MainWindow(QMainWindow):
         qnh = wx.get("qnh_hpa")
         qnh_s = f"Q{qnh}" if qnh else ""
         sky_s = str(wx.get("sky") or "")
+        wx_code = format_airport_display_code(str(wx.get("icao") or ""), self.cfg.get("airports"))
 
         self.lbl_wx_main.setText(
-            f"<b style='color:{t['accent']}'>{wx['icao']}</b> "
+            f"<b style='color:{t['accent']}'>{wx_code}</b> "
             f"<b style='color:{cat_col}'>[{cat}]</b> "
             f"{wind_s}  <span style='color:{t['text_secondary']}'>{temp_s}</span>"
         )
@@ -4869,7 +5033,11 @@ class MainWindow(QMainWindow):
         self.lbl_status_left.setText(
             f"<b style='color:{t['accent']}'>{mode_map[self.cfg['mode']]}</b> · {rng_s} · {len(self.aircraft_visible)}/{len(self.aircraft_all)}"
         )
-        loc_s = "GPS FIX" if self.gps_active else self.cfg["center_label"]
+        loc_s = (
+            "GPS FIX"
+            if self.gps_active
+            else format_airport_display_code(str(self.cfg["center_label"]), self.cfg.get("airports"))
+        )
         sdr_s = s["sdr_on"] if self.sdr_rail_on else s["sdr_off"]
         self.lbl_status_right.setText(f"{loc_s} · {sdr_s}")
 
