@@ -2055,15 +2055,46 @@ class LocalDecoderManager:
                 raw = self._log_path.read_text(encoding="utf-8", errors="replace")
                 lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
                 if lines:
-                    return " | ".join(lines[-2:])[:220]
+                    return " | ".join(lines[:4] if len(lines) <= 4 else (lines[:2] + lines[-2:]))[:260]
         except Exception:
             pass
         return ""
 
+    def _build_decoder_cmd(self, name: str, binary: str, beast_port: int) -> List[str]:
+        help_text = ""
+        try:
+            res = subprocess.run(
+                [binary, "--help"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=2.5,
+                check=False,
+            )
+            help_text = res.stdout or ""
+        except Exception:
+            help_text = ""
+
+        cmd: List[str] = [binary]
+        if name == "readsb":
+            if (not help_text) or ("--device-type" in help_text):
+                cmd.extend(["--device-type", "rtlsdr"])
+        if (not help_text) or ("--net" in help_text):
+            cmd.append("--net")
+        if (not help_text) or ("--net-bo-port" in help_text):
+            cmd.extend(["--net-bo-port", str(beast_port)])
+        if (not help_text) or ("--write-json" in help_text):
+            cmd.extend(["--write-json", str(self._json_dir)])
+        if (not help_text) or ("--quiet" in help_text):
+            cmd.append("--quiet")
+        return cmd
+
     def _format_exit_error(self, name: str, rc: int, tail: str, sdr_hook_enabled: bool) -> str:
         low = tail.lower()
         hint = ""
-        if any(k in low for k in ("no supported rtlsdr", "no such device", "rtlsdr_open", "found 0 device")):
+        if any(k in low for k in ("not recognized", "unknown device type", "unsupported sdr")):
+            hint = " — installed readsb lacks RTL-SDR support (install dump1090-fa or wiedehopf readsb)"
+        elif any(k in low for k in ("no supported rtlsdr", "no such device", "rtlsdr_open", "found 0 device")):
             if shutil.which("aiov2_ctl") and not sdr_hook_enabled:
                 hint = " — enable 'AIO v2 SDR Power Hook' in Web UI -> Data Sources"
             else:
@@ -2159,30 +2190,13 @@ class LocalDecoderManager:
             self._close_log()
             self._log_fh = self._log_path.open("w", encoding="utf-8")
 
-            if name == "readsb":
-                cmd = [
-                    binary,
-                    "--device-type", "rtlsdr",
-                    "--net",
-                    "--net-bo-port", str(beast_port),
-                    "--write-json", str(self._json_dir),
-                    "--write-json-every", "1",
-                    "--quiet",
-                ]
-            else:
-                cmd = [
-                    binary,
-                    "--net",
-                    "--net-bo-port", str(beast_port),
-                    "--write-json", str(self._json_dir),
-                    "--quiet",
-                ]
+            cmd = self._build_decoder_cmd(name, binary, beast_port)
             self.active_binary = name
             self.started_at = time.time()
             self._proc = subprocess.Popen(
                 cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=self._log_fh,
+                stdout=self._log_fh,
+                stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
 
