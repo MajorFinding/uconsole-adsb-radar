@@ -4,17 +4,19 @@
 # Tested for Parrot Security OS 7.5 ("echo", LXQt/X11, ARM64) & Debian 13 ("trixie", ARM64)
 # Installs into ~/.local by default (no root required).
 # Options:
-#   ./install.sh                 User install (~/.local/bin + LXQt menu entry)
-#   ./install.sh --system        System-wide install (/usr/local/bin, uses sudo)
-#   ./install.sh --uninstall     Remove user installation
-#   ./install.sh --system --uninstall  Remove system-wide installation
+#   bash install.sh                       User install (~/.local/bin + LXQt menu entry)
+#   bash install.sh --system              System-wide install (/usr/local/bin, uses sudo)
+#   bash install.sh --uninstall           Remove user installation
+#   bash install.sh --system --uninstall  Remove system-wide installation
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_SCRIPT="uconsole_adsb_radar.py"
 DESKTOP_FILE="uconsole-adsb-radar.desktop"
+WEBUI_DESKTOP_FILE="uconsole-adsb-radar-webui.desktop"
 BIN_NAME="uconsole-adsb-radar"
+WEBUI_BIN_NAME="uconsole-adsb-radar-webui"
 
 SYSTEM_MODE=false
 UNINSTALL_MODE=false
@@ -47,8 +49,8 @@ fi
 
 if [[ "${UNINSTALL_MODE}" == true ]]; then
   echo "==> Uninstalling uConsole ADS-B Radar (${BIN_DIR})..."
-  ${SUDO} rm -f "${BIN_DIR}/${BIN_NAME}"
-  ${SUDO} rm -f "${APP_DIR}/${DESKTOP_FILE}"
+  ${SUDO} rm -f "${BIN_DIR}/${BIN_NAME}" "${BIN_DIR}/${WEBUI_BIN_NAME}"
+  ${SUDO} rm -f "${APP_DIR}/${DESKTOP_FILE}" "${APP_DIR}/${WEBUI_DESKTOP_FILE}"
   ${SUDO} rm -f "${ICON_DIR}/uconsole-adsb-radar.svg"
   if command -v update-desktop-database >/dev/null 2>&1; then
     ${SUDO} update-desktop-database "${APP_DIR}" 2>/dev/null || true
@@ -83,11 +85,62 @@ if (( ${#MISSING_PKGS[@]} > 0 )); then
   fi
 fi
 
-# 2. Create target directories
+# 2. Create target directories (including default offline OSM tiles folder)
 ${SUDO} mkdir -p "${BIN_DIR}" "${APP_DIR}" "${ICON_DIR}"
+mkdir -p "${HOME}/.local/share/uconsole-adsb-radar/tiles"
 
-# 3. Install executable & SVG icon
+# 3. Install radar executable & Web UI Firefox launcher
 ${SUDO} install -m 0755 "${SCRIPT_DIR}/${APP_SCRIPT}" "${BIN_DIR}/${BIN_NAME}"
+
+cat <<EOF | ${SUDO} tee "${BIN_DIR}/${WEBUI_BIN_NAME}" >/dev/null
+#!/usr/bin/env bash
+# Launches uConsole ADS-B Radar (if not already running) and opens its Web UI in Firefox.
+set -euo pipefail
+
+APP_BIN="${BIN_DIR}/${BIN_NAME}"
+PORT="\$(python3 -c 'import json, pathlib
+p = pathlib.Path.home() / ".config/uconsole-adsb-radar/config.json"
+try:
+    print(int(json.loads(p.read_text()).get("web_ui_port", 8088)))
+except Exception:
+    print(8088)
+' 2>/dev/null || echo 8088)"
+URL="http://localhost:\${PORT}"
+
+port_ready() {
+  python3 -c "import socket, sys
+s = socket.socket()
+s.settimeout(0.4)
+try:
+    s.connect(('127.0.0.1', int(sys.argv[1])))
+    s.close()
+    sys.exit(0)
+except Exception:
+    sys.exit(1)
+" "\${PORT}"
+}
+
+if ! port_ready; then
+  nohup "\${APP_BIN}" >/dev/null 2>&1 &
+  for _ in \$(seq 1 25); do
+    sleep 0.25
+    if port_ready; then
+      break
+    fi
+  done
+fi
+
+for browser in firefox firefox-esr xdg-open chromium chromium-browser; do
+  if command -v "\${browser}" >/dev/null 2>&1; then
+    nohup "\${browser}" "\${URL}" >/dev/null 2>&1 &
+    exit 0
+  fi
+done
+
+echo "Could not find Firefox or xdg-open. Open \${URL} manually in your browser." >&2
+exit 1
+EOF
+${SUDO} chmod 0755 "${BIN_DIR}/${WEBUI_BIN_NAME}"
 
 cat <<'EOF' | ${SUDO} tee "${ICON_DIR}/uconsole-adsb-radar.svg" >/dev/null
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
@@ -102,20 +155,42 @@ cat <<'EOF' | ${SUDO} tee "${ICON_DIR}/uconsole-adsb-radar.svg" >/dev/null
 </svg>
 EOF
 
-# 4. Install LXQt/Freedesktop menu entry with absolute Exec path
+# 4. Install both LXQt/Freedesktop menu entries with absolute Exec paths
 sed "s|^Exec=.*|Exec=${BIN_DIR}/${BIN_NAME}|" "${SCRIPT_DIR}/${DESKTOP_FILE}" \
   | ${SUDO} tee "${APP_DIR}/${DESKTOP_FILE}" >/dev/null
+
+if [[ -f "${SCRIPT_DIR}/${WEBUI_DESKTOP_FILE}" ]]; then
+  sed "s|^Exec=.*|Exec=${BIN_DIR}/${WEBUI_BIN_NAME}|" "${SCRIPT_DIR}/${WEBUI_DESKTOP_FILE}" \
+    | ${SUDO} tee "${APP_DIR}/${WEBUI_DESKTOP_FILE}" >/dev/null
+else
+  cat <<EOF | ${SUDO} tee "${APP_DIR}/${WEBUI_DESKTOP_FILE}" >/dev/null
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=uConsole ADS-B Web UI
+GenericName=ADS-B Radar Browser Settings
+Comment=Open the uConsole ADS-B Radar Web Settings UI (http://localhost:8088) in Firefox
+Exec=${BIN_DIR}/${WEBUI_BIN_NAME}
+Icon=uconsole-adsb-radar
+Terminal=false
+Categories=Network;Utility;HamRadio;
+StartupNotify=true
+EOF
+fi
 
 if command -v update-desktop-database >/dev/null 2>&1; then
   ${SUDO} update-desktop-database "${APP_DIR}" 2>/dev/null || true
 fi
 
 echo "==> Installation complete!"
-echo "    Binary: ${BIN_DIR}/${BIN_NAME}"
-echo "    Menu:   ${APP_DIR}/${DESKTOP_FILE}"
+echo "    Radar Binary:  ${BIN_DIR}/${BIN_NAME}"
+echo "    Web UI Script: ${BIN_DIR}/${WEBUI_BIN_NAME}"
+echo "    Menu Entries:  ${APP_DIR}/${DESKTOP_FILE}"
+echo "                   ${APP_DIR}/${WEBUI_DESKTOP_FILE}"
+echo "    Offline Tiles: ${HOME}/.local/share/uconsole-adsb-radar/tiles"
 if [[ "${SYSTEM_MODE}" == false && ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
   echo "Note: ${BIN_DIR} is not yet in PATH. Launch from the LXQt menu or run:"
   echo "  ${BIN_DIR}/${BIN_NAME}"
 else
-  echo "Run with: ${BIN_NAME}"
+  echo "Run with: ${BIN_NAME}  (or ${WEBUI_BIN_NAME} to open Settings in Firefox)"
 fi

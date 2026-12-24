@@ -8,20 +8,25 @@ Optimized for 1280x720 (5", 294 PPI, 1.0x scaling, thumb keyboard + optical trac
 Runs without root/pip on Parrot Security OS 7.5 ("echo") and Debian 13 ("trixie").
 APT dependencies only: python3-pyqt6, python3-requests
 Features:
-- Online ADS-B (adsb.fi / adsb.lol / airplanes.live), Local readsb JSON / Mode-S Beast TCP (30005), Demo mode
-- Editable Airports & Runways stored in ~/.config/uconsole-adsb-radar/config.json
-- Optional built-in Browser Settings UI (http://localhost:8088) like ESP32 ADSB-Radar
+- Online ADS-B (Airplanes.live / ADSB.lol / ADSB.fi with auto-fallback), Local readsb/dump1090 JSON or Mode-S Beast TCP (30005), Demo mode
+- Zero-Autostart Hacker Gadgets AIO v2 hooks (aiov2_ctl SDR/GPS + 2s enumeration wait, Polkit gpsd + direct NMEA fallback, on-demand readsb/dump1090)
+- Optional OpenStreetMap radar map underlay with opacity slider (0-100%) and offline tile folder / .mbtiles support
+- Aircraft Details popup (Planespotters.net public photo API + hexdb.io) with top-left X close button
+- 4-Section Browser Settings UI (http://localhost:8088): General, Custom Airport & Runway (with Search), Data Sources, Location (with interactive OSM map)
 - English (default) & German localization
 """
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import math
 import os
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -29,6 +34,7 @@ import time
 import urllib.parse
 import urllib.request
 import webbrowser
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -52,10 +58,12 @@ from PyQt6.QtGui import (
     QBrush,
     QColor,
     QFont,
+    QImage,
     QKeyEvent,
     QPainter,
     QPainterPath,
     QPen,
+    QPixmap,
     QPolygonF,
     QRadialGradient,
     QWheelEvent,
@@ -78,6 +86,7 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QPushButton,
+    QSlider,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -89,6 +98,8 @@ from PyQt6.QtWidgets import (
 APP_NAME = "uConsole ADS-B Radar"
 CONFIG_DIR = Path.home() / ".config" / "uconsole-adsb-radar"
 CONFIG_PATH = CONFIG_DIR / "config.json"
+CACHE_DIR = Path.home() / ".cache" / "uconsole-adsb-radar"
+DEFAULT_TILE_DIR = Path.home() / ".local" / "share" / "uconsole-adsb-radar" / "tiles"
 
 NM_TO_KM = 1.852
 FT_TO_M = 0.3048
@@ -97,13 +108,39 @@ FPM_TO_MS = 0.00508
 RANGE_STEPS = [10, 25, 50, 100, 200]
 LABEL_MODES = ["full", "callsign", "trails", "minimal"]
 DATA_MODES = ["online", "local", "demo"]
+ONLINE_SOURCES = ["airplanes.live", "adsb.lol", "adsb.fi"]
+MAP_STYLES = ["dark-atc", "osm"]
+LOCATION_SOURCES = ["manual", "gps", "airport", "place"]
 FONT_OFFSETS = [0, 1, 2, 3, 4]
 
-ONLINE_ENDPOINTS = [
-    ("ADSB.FI", "https://opendata.adsb.fi/api/v2/lat/{lat:.4f}/lon/{lon:.4f}/dist/{dist}"),
-    ("ADSB.LOL", "https://api.adsb.lol/v2/lat/{lat:.4f}/lon/{lon:.4f}/dist/{dist}"),
-    ("AIRPLANES.LIVE", "https://api.airplanes.live/v2/point/{lat:.4f}/{lon:.4f}/{dist}"),
-]
+ONLINE_ENDPOINTS_MAP: Dict[str, Tuple[str, str]] = {
+    "airplanes.live": ("AIRPLANES.LIVE", "https://api.airplanes.live/v2/point/{lat:.4f}/{lon:.4f}/{dist}"),
+    "adsb.lol": ("ADSB.LOL", "https://api.adsb.lol/v2/lat/{lat:.4f}/lon/{lon:.4f}/dist/{dist}"),
+    "adsb.fi": ("ADSB.FI", "https://opendata.adsb.fi/api/v2/lat/{lat:.4f}/lon/{lon:.4f}/dist/{dist}"),
+}
+ONLINE_ENDPOINTS = [ONLINE_ENDPOINTS_MAP[k] for k in ONLINE_SOURCES]
+
+
+def open_url_in_browser(url: str) -> None:
+    """Opens URL reliably on uConsole (prefers Firefox / Firefox ESR / xdg-open cleanly detached)."""
+    for candidate in ("firefox", "firefox-esr", "xdg-open", "chromium", "chromium-browser"):
+        binary = shutil.which(candidate)
+        if binary:
+            try:
+                subprocess.Popen(
+                    [binary, url],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return
+            except Exception:
+                pass
+    try:
+        webbrowser.open(url)
+    except Exception:
+        pass
+
 
 
 def default_airports() -> List[Dict[str, Any]]:
@@ -275,9 +312,13 @@ UI_STRINGS: Dict[str, Dict[str, Any]] = {
         "det_dist": "DISTANCE",
         "det_brg": "BEARING",
         "det_pos": "POSITION / SOURCE",
-        "keys": "± Rng · ↑↓ Sel · S Sort · M Mode · T Theme · L Lbl · U Unit · W WX · G GPS · C Cfg · F · Q",
-        "gps_query": "Querying gpsd (localhost:2947)...",
-        "cfg_title": "Station, Airports & Receiver Settings",
+        "btn_details": "Details",
+        "det_loading": "Loading photo & aircraft details from Planespotters.net...",
+        "det_no_photo": "No Planespotters.net photo available for this ICAO hex (or offline).",
+        "det_open_ps": "Open Planespotters.net",
+        "keys": "± Rng · ↑↓ Sel · S Sort · M Mode · T Theme · L Lbl · U Unit · B Map · W WX · G GPS · C Cfg · F · Q",
+        "gps_query": "Querying uConsole AIO v2 GPS (gpsd / UART NMEA)...",
+        "cfg_title": "Station, Map, Airports & Receiver Settings",
         "wx_loading": "Fetching airport METAR...",
         "wx_unavailable": "Airport METAR unavailable",
     },
@@ -302,9 +343,13 @@ UI_STRINGS: Dict[str, Dict[str, Any]] = {
         "det_dist": "DISTANZ",
         "det_brg": "PEILUNG",
         "det_pos": "POSITION / QUELLE",
-        "keys": "± Rng · ↑↓ Wahl · S Sort · M Mod · T Theme · L Lbl · U Einh · W WX · G GPS · C Cfg · F · Q",
-        "gps_query": "Frage gpsd (localhost:2947) ab...",
-        "cfg_title": "Standort, Flughäfen & Empfänger-Optionen",
+        "btn_details": "Details",
+        "det_loading": "Lade Foto & Flugzeugdaten von Planespotters.net...",
+        "det_no_photo": "Kein Planespotters.net-Foto für diesen ICAO-Hex verfügbar (oder offline).",
+        "det_open_ps": "Auf Planespotters.net öffnen",
+        "keys": "± Rng · ↑↓ Wahl · S Sort · M Mod · T Theme · L Lbl · U Einh · B Karte · W WX · G GPS · C Cfg · F · Q",
+        "gps_query": "Frage uConsole AIO v2 GPS (gpsd / UART NMEA) ab...",
+        "cfg_title": "Standort, Karte, Flughäfen & Empfänger",
         "wx_loading": "Lade Flughafen-METAR...",
         "wx_unavailable": "Flughafen-METAR nicht erreichbar",
     },
@@ -372,23 +417,33 @@ def default_config() -> Dict[str, Any]:
         "center_lat": 50.0379,
         "center_lon": 8.5622,
         "center_label": "EDDF",
+        "location_source": "manual",
         "mode": "online",
+        "online_source": "airplanes.live",
+        "online_auto_fallback": True,
         "range_nm": 50,
+        "startup_range_nm": 50,
         "theme": "atc-green",
         "label_mode": "full",
         "units": "aviation",
         "font_size_offset": 3,
         "poll_interval_sec": 6,
-        "local_feed_type": "json",
+        "local_feed_type": "beast",
         "local_json_url": "http://127.0.0.1:8080/data/aircraft.json",
         "local_beast_host": "127.0.0.1",
         "local_beast_port": 30005,
-        "aiov2_sdr_control": False,
+        "local_auto_launch_decoder": True,
+        "aiov2_sdr_control": True,
+        "aiov2_gps_control": True,
         "show_airports": True,
         "show_coastlines": True,
         "show_sweep": True,
         "show_weather": True,
         "weather_icao": "",
+        "show_map_underlay": False,
+        "map_opacity": 45,
+        "map_style": "dark-atc",
+        "map_tile_dir": str(DEFAULT_TILE_DIR),
         "fullscreen": False,
         "web_ui_enabled": True,
         "web_ui_host": "127.0.0.1",
@@ -453,12 +508,34 @@ def load_config() -> Dict[str, Any]:
         cfg["language"] = "en"
     if cfg.get("units") not in ("aviation", "metric"):
         cfg["units"] = "aviation"
+    if cfg.get("online_source") not in ONLINE_SOURCES:
+        cfg["online_source"] = "airplanes.live"
+    if cfg.get("map_style") not in MAP_STYLES:
+        cfg["map_style"] = "dark-atc"
+    if cfg.get("location_source") not in LOCATION_SOURCES:
+        cfg["location_source"] = "manual"
     try:
         fo = int(cfg.get("font_size_offset", 3))
     except (TypeError, ValueError):
         fo = 3
     cfg["font_size_offset"] = max(0, min(4, fo))
+    try:
+        op = int(cfg.get("map_opacity", 45))
+    except (TypeError, ValueError):
+        op = 45
+    cfg["map_opacity"] = max(0, min(100, op))
+    try:
+        sr = int(cfg.get("startup_range_nm", cfg.get("range_nm", 50)))
+    except (TypeError, ValueError):
+        sr = 50
+    cfg["startup_range_nm"] = sr if sr in RANGE_STEPS else 50
+    cfg["range_nm"] = cfg["startup_range_nm"]
     cfg["show_weather"] = bool(cfg.get("show_weather", True))
+    cfg["show_map_underlay"] = bool(cfg.get("show_map_underlay", False))
+    cfg["online_auto_fallback"] = bool(cfg.get("online_auto_fallback", True))
+    cfg["local_auto_launch_decoder"] = bool(cfg.get("local_auto_launch_decoder", True))
+    cfg["aiov2_gps_control"] = bool(cfg.get("aiov2_gps_control", True))
+    cfg["map_tile_dir"] = str(cfg.get("map_tile_dir") or DEFAULT_TILE_DIR).strip()
     cfg["weather_icao"] = re.sub(r"[^A-Z0-9]", "", str(cfg.get("weather_icao", "")).upper())[:4]
     cfg["airports"] = sanitize_airports(cfg.get("airports"))
     return cfg
@@ -473,176 +550,1134 @@ def save_config(cfg: Dict[str, Any]) -> None:
         pass
 
 
-# --- Built-in Zero-Dependency Local Browser Settings UI (like ESP32 ADSB-Radar) ---
+# --- Built-in Offline Airport Search Catalog + Optional On-Demand OurAirports Cache ---
 
-WEB_UI_HTML = """<!doctype html>
+BUILTIN_AIRPORT_CATALOG: List[Tuple[str, str, str, str, str, float, float, List[Tuple[float, float]]]] = [
+    ("LOWW", "VIE", "Vienna International (Wien-Schwechat)", "Vienna Wien", "AT", 48.1103, 16.5697, [(113.0, 1.89), (162.0, 1.94)]),
+    ("LOWS", "SZG", "Salzburg W. A. Mozart", "Salzburg", "AT", 47.7933, 13.0043, [(155.0, 1.48)]),
+    ("LOWI", "INN", "Innsbruck Kranebitten", "Innsbruck", "AT", 47.2602, 11.3440, [(78.0, 1.08)]),
+    ("LOWG", "GRZ", "Graz Thalerhof", "Graz", "AT", 46.9911, 15.4396, [(168.0, 1.62)]),
+    ("LOWL", "LNZ", "Linz Blue Danube", "Linz", "AT", 48.2332, 14.1875, [(82.0, 1.62)]),
+    ("LOWK", "KLU", "Klagenfurt", "Klagenfurt", "AT", 46.6425, 14.3377, [(104.0, 1.47)]),
+    ("EDDF", "FRA", "Frankfurt am Main", "Frankfurt", "DE", 50.0379, 8.5622, [(69.0, 2.16), (179.0, 2.16)]),
+    ("EDDM", "MUC", "Munich Franz Josef Strauss", "Munich München", "DE", 48.3538, 11.7861, [(81.0, 2.16)]),
+    ("EDDB", "BER", "Berlin Brandenburg", "Berlin", "DE", 52.3667, 13.5033, [(68.0, 1.94)]),
+    ("EDDH", "HAM", "Hamburg", "Hamburg", "DE", 53.6304, 9.9882, [(49.0, 1.75), (150.0, 1.98)]),
+    ("EDDL", "DUS", "Dusseldorf", "Dusseldorf Düsseldorf", "DE", 51.2895, 6.7668, [(52.0, 1.62)]),
+    ("EDDK", "CGN", "Cologne/Bonn", "Cologne Köln Bonn", "DE", 50.8659, 7.1427, [(138.0, 2.06), (60.0, 1.33)]),
+    ("EDDS", "STR", "Stuttgart", "Stuttgart", "DE", 48.6899, 9.2219, [(72.0, 1.81)]),
+    ("EDDN", "NUE", "Nuremberg", "Nuremberg Nürnberg", "DE", 49.4987, 11.0669, [(98.0, 1.46)]),
+    ("EDDV", "HAJ", "Hannover", "Hannover Hanover", "DE", 52.4611, 9.6850, [(92.0, 2.05)]),
+    ("EDDP", "LEJ", "Leipzig/Halle", "Leipzig Halle", "DE", 51.4239, 12.2364, [(82.0, 1.94)]),
+    ("EDDW", "BRE", "Bremen", "Bremen", "DE", 53.0475, 8.7867, [(91.0, 1.10)]),
+    ("EDDC", "DRS", "Dresden", "Dresden", "DE", 51.1328, 13.7672, [(38.0, 1.54)]),
+    ("EDLW", "DTM", "Dortmund", "Dortmund", "DE", 51.5183, 7.6122, [(61.0, 1.08)]),
+    ("EDJA", "FMM", "Memmingen Allgau", "Memmingen", "DE", 47.9888, 10.2395, [(61.0, 1.42)]),
+    ("LSZH", "ZRH", "Zurich Kloten", "Zurich Zürich", "CH", 47.4647, 8.5492, [(136.0, 1.78), (155.0, 2.00)]),
+    ("LSGG", "GVA", "Geneva Cointrin", "Geneva Genf", "CH", 46.2381, 6.1090, [(44.0, 2.11)]),
+    ("LFSB", "BSL", "EuroAirport Basel Mulhouse", "Basel Mulhouse", "CH", 47.5900, 7.5299, [(154.0, 2.10)]),
+    ("LSZB", "BRN", "Bern Belp", "Bern", "CH", 46.9141, 7.4972, [(140.0, 0.93)]),
+    ("LZIB", "BTS", "Bratislava M. R. Stefanik", "Bratislava", "SK", 48.1702, 17.2127, [(130.0, 1.72), (40.0, 1.57)]),
+    ("LKPR", "PRG", "Prague Vaclav Havel", "Prague Prag", "CZ", 50.1008, 14.2600, [(62.0, 2.00), (124.0, 1.75)]),
+    ("LHBP", "BUD", "Budapest Ferenc Liszt", "Budapest", "HU", 47.4369, 19.2556, [(133.0, 2.00)]),
+    ("LJLJ", "LJU", "Ljubljana Joze Pucnik", "Ljubljana", "SI", 46.2237, 14.4576, [(126.0, 1.78)]),
+    ("LDZA", "ZAG", "Zagreb Franjo Tudman", "Zagreb", "HR", 45.7429, 16.0688, [(46.0, 1.76)]),
+    ("EPWA", "WAW", "Warsaw Chopin", "Warsaw Warschau", "PL", 52.1657, 20.9671, [(146.0, 2.05), (108.0, 1.51)]),
+    ("EPKK", "KRK", "Krakow John Paul II", "Krakow Krakau", "PL", 50.0777, 19.7848, [(73.0, 1.38)]),
+    ("ELLX", "LUX", "Luxembourg Findel", "Luxembourg", "LU", 49.6233, 6.2044, [(59.0, 2.16)]),
+    ("EHAM", "AMS", "Amsterdam Schiphol", "Amsterdam", "NL", 52.3086, 4.7639, [(183.0, 2.05), (87.0, 1.86)]),
+    ("EBBR", "BRU", "Brussels Zaventem", "Brussels Brüssel", "BE", 50.9014, 4.4844, [(65.0, 1.96), (16.0, 1.61)]),
+    ("LFPG", "CDG", "Paris Charles de Gaulle", "Paris", "FR", 49.0097, 2.5479, [(85.0, 2.27)]),
+    ("LFPO", "ORY", "Paris Orly", "Paris", "FR", 48.7233, 2.3794, [(61.0, 1.97)]),
+    ("LFMN", "NCE", "Nice Cote d'Azur", "Nice Nizza", "FR", 43.6584, 7.2159, [(42.0, 1.60)]),
+    ("LFLL", "LYS", "Lyon Saint-Exupery", "Lyon", "FR", 45.7256, 5.0811, [(176.0, 2.16)]),
+    ("EGLL", "LHR", "London Heathrow", "London", "GB", 51.4700, -0.4543, [(90.0, 2.10)]),
+    ("EGKK", "LGW", "London Gatwick", "London", "GB", 51.1537, -0.1821, [(80.0, 1.79)]),
+    ("EGSS", "STN", "London Stansted", "London", "GB", 51.8850, 0.2350, [(43.0, 1.65)]),
+    ("EGCC", "MAN", "Manchester", "Manchester", "GB", 53.3537, -2.2750, [(52.0, 1.65)]),
+    ("EGPH", "EDI", "Edinburgh", "Edinburgh", "GB", 55.9500, -3.3725, [(61.0, 1.38)]),
+    ("EIDW", "DUB", "Dublin", "Dublin", "IE", 53.4213, -6.2701, [(97.0, 1.78)]),
+    ("LIRF", "FCO", "Rome Fiumicino", "Rome Rom", "IT", 41.8003, 12.2389, [(162.0, 2.11), (67.0, 1.78)]),
+    ("LIMC", "MXP", "Milan Malpensa", "Milan Mailand", "IT", 45.6306, 8.7281, [(168.0, 2.12)]),
+    ("LIPZ", "VCE", "Venice Marco Polo", "Venice Venedig", "IT", 45.5053, 12.3519, [(42.0, 1.78)]),
+    ("LIPE", "BLQ", "Bologna Guglielmo Marconi", "Bologna", "IT", 44.5354, 11.2887, [(119.0, 1.51)]),
+    ("LEMD", "MAD", "Madrid Barajas", "Madrid", "ES", 40.4719, -3.5626, [(142.0, 2.21), (180.0, 2.35)]),
+    ("LEBL", "BCN", "Barcelona El Prat", "Barcelona", "ES", 41.2974, 2.0833, [(65.0, 1.81)]),
+    ("LEPA", "PMI", "Palma de Mallorca", "Palma Mallorca", "ES", 39.5517, 2.7388, [(58.0, 1.76)]),
+    ("LPPT", "LIS", "Lisbon Humberto Delgado", "Lisbon Lissabon", "PT", 38.7813, -9.1359, [(24.0, 2.05)]),
+    ("EKCH", "CPH", "Copenhagen Kastrup", "Copenhagen Kopenhagen", "DK", 55.6180, 12.6560, [(40.0, 1.94), (120.0, 1.51)]),
+    ("ESSA", "ARN", "Stockholm Arlanda", "Stockholm", "SE", 59.6519, 17.9186, [(9.0, 1.78), (78.0, 1.35)]),
+    ("ENGM", "OSL", "Oslo Gardermoen", "Oslo", "NO", 60.1939, 11.1004, [(14.0, 1.94)]),
+    ("EFHK", "HEL", "Helsinki Vantaa", "Helsinki", "FI", 60.3172, 24.9633, [(41.0, 1.86), (149.0, 1.57)]),
+    ("LGAV", "ATH", "Athens Eleftherios Venizelos", "Athens Athen", "GR", 37.9364, 23.9445, [(36.0, 2.16)]),
+    ("LTFM", "IST", "Istanbul Airport", "Istanbul", "TR", 41.2753, 28.7519, [(172.0, 2.21)]),
+    ("OMDB", "DXB", "Dubai International", "Dubai", "AE", 25.2532, 55.3657, [(120.0, 2.40)]),
+    ("KJFK", "JFK", "New York John F. Kennedy", "New York", "US", 40.6413, -73.7781, [(44.0, 1.99), (134.0, 2.40)]),
+    ("KEWR", "EWR", "Newark Liberty", "Newark New York", "US", 40.6895, -74.1745, [(39.0, 1.65)]),
+    ("KLAX", "LAX", "Los Angeles International", "Los Angeles", "US", 33.9416, -118.4085, [(83.0, 2.10)]),
+    ("KORD", "ORD", "Chicago O'Hare", "Chicago", "US", 41.9742, -87.9073, [(90.0, 2.16), (140.0, 1.78)]),
+    ("KSFO", "SFO", "San Francisco International", "San Francisco", "US", 37.6213, -122.3790, [(118.0, 1.95), (28.0, 1.41)]),
+    ("KATL", "ATL", "Atlanta Hartsfield-Jackson", "Atlanta", "US", 33.6407, -84.4277, [(90.0, 2.02)]),
+    ("CYYZ", "YYZ", "Toronto Pearson", "Toronto", "CA", 43.6777, -79.6248, [(55.0, 1.83), (145.0, 1.50)]),
+    ("RJTT", "HND", "Tokyo Haneda", "Tokyo", "JP", 35.5494, 139.7798, [(157.0, 1.62), (40.0, 1.35)]),
+    ("WSSS", "SIN", "Singapore Changi", "Singapore", "SG", 1.3644, 103.9915, [(23.0, 2.16)]),
+    ("YSSY", "SYD", "Sydney Kingsford Smith", "Sydney", "AU", -33.9461, 151.1772, [(168.0, 2.14), (72.0, 1.37)]),
+]
+
+_OURAIRPORTS_CACHE_PATH = CACHE_DIR / "ourairports_cache.json"
+_OURAIRPORTS_MEM: Optional[List[Dict[str, Any]]] = None
+
+
+def _get_airport_catalog() -> List[Dict[str, Any]]:
+    global _OURAIRPORTS_MEM
+    if _OURAIRPORTS_MEM is not None:
+        return _OURAIRPORTS_MEM
+    if _OURAIRPORTS_CACHE_PATH.exists():
+        try:
+            with _OURAIRPORTS_CACHE_PATH.open("r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, list) and data:
+                _OURAIRPORTS_MEM = data
+                return _OURAIRPORTS_MEM
+        except Exception:
+            pass
+    return [
+        {
+            "icao": icao,
+            "iata": iata,
+            "name": name,
+            "city": city,
+            "country": country,
+            "lat": lat,
+            "lon": lon,
+            "runways": [{"heading_deg": h, "length_nm": l} for h, l in rwys],
+        }
+        for icao, iata, name, city, country, lat, lon, rwys in BUILTIN_AIRPORT_CATALOG
+    ]
+
+
+def search_airports_catalog(query: str, limit: int = 25) -> List[Dict[str, Any]]:
+    q = query.strip().lower()
+    catalog = _get_airport_catalog()
+    if not q:
+        return catalog[:limit]
+    tokens = [tok for tok in q.split() if tok]
+    scored: List[Tuple[int, Dict[str, Any]]] = []
+    for a in catalog:
+        icao = str(a.get("icao", "")).lower()
+        iata = str(a.get("iata", "")).lower()
+        name = str(a.get("name", "")).lower()
+        city = str(a.get("city", "")).lower()
+        country = str(a.get("country", "")).lower()
+        hay = f"{icao} {iata} {name} {city} {country}"
+        if not all(tok in hay for tok in tokens):
+            continue
+        score = 50
+        if icao == q or iata == q:
+            score = 0
+        elif icao.startswith(q) or iata.startswith(q):
+            score = 5
+        elif city.startswith(q):
+            score = 10
+        elif name.startswith(q):
+            score = 15
+        scored.append((score, a))
+    scored.sort(key=lambda pair: (pair[0], pair[1].get("icao", "")))
+    return [item for _, item in scored[:limit]]
+
+
+def download_ourairports_db() -> Tuple[bool, str, int]:
+    """Downloads public OurAirports airports.csv + runways.csv into ~/.cache/uconsole-adsb-radar/."""
+    global _OURAIRPORTS_MEM
+    try:
+        ap_csv = fetch_text_url(
+            "https://davidmegginson.github.io/ourairports-data/airports.csv", timeout=20.0
+        )
+        rw_csv = fetch_text_url(
+            "https://davidmegginson.github.io/ourairports-data/runways.csv", timeout=20.0
+        )
+        runways_by_ident: Dict[str, List[Dict[str, float]]] = {}
+        for row in csv.DictReader(io.StringIO(rw_csv)):
+            ident = (row.get("airport_ident") or "").strip().upper()
+            if not ident or row.get("closed") == "1":
+                continue
+            try:
+                len_ft = float(row.get("length_ft") or 0)
+                if len_ft < 1800:
+                    continue
+                len_nm = max(0.4, min(4.0, round(len_ft / 6076.12, 2)))
+                hdg_raw = row.get("le_heading_degT") or ""
+                if hdg_raw:
+                    hdg = float(hdg_raw) % 360.0
+                else:
+                    le_id = re.sub(r"[^0-9]", "", row.get("le_ident") or "")
+                    if not le_id:
+                        continue
+                    hdg = (int(le_id) * 10.0) % 360.0
+                lst = runways_by_ident.setdefault(ident, [])
+                if len(lst) < 3 and all(abs(x["heading_deg"] - hdg) > 8.0 for x in lst):
+                    lst.append({"heading_deg": round(hdg, 1), "length_nm": len_nm})
+            except Exception:
+                continue
+
+        out: List[Dict[str, Any]] = []
+        for row in csv.DictReader(io.StringIO(ap_csv)):
+            atype = row.get("type") or ""
+            if atype not in ("large_airport", "medium_airport"):
+                continue
+            icao = (row.get("ident") or "").strip().upper()
+            if not (3 <= len(icao) <= 6):
+                continue
+            try:
+                lat = float(row.get("latitude_deg") or "")
+                lon = float(row.get("longitude_deg") or "")
+            except ValueError:
+                continue
+            rwys = runways_by_ident.get(icao) or [{"heading_deg": 90.0, "length_nm": 1.6}]
+            out.append(
+                {
+                    "icao": icao,
+                    "iata": (row.get("iata_code") or "").strip().upper()[:4],
+                    "name": (row.get("name") or icao).strip()[:40],
+                    "city": (row.get("municipality") or "").strip()[:36],
+                    "country": (row.get("iso_country") or "").strip().upper()[:4],
+                    "lat": round(lat, 5),
+                    "lon": round(lon, 5),
+                    "runways": rwys,
+                }
+            )
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        with _OURAIRPORTS_CACHE_PATH.open("w", encoding="utf-8") as fh:
+            json.dump(out, fh)
+        _OURAIRPORTS_MEM = out
+        return True, f"Cached {len(out)} global airports with runways in {_OURAIRPORTS_CACHE_PATH}", len(out)
+    except Exception as exc:
+        return False, f"OurAirports download failed: {exc}", 0
+
+
+# --- Offline + Online OpenStreetMap Tile Provider (Folder + .mbtiles + Cache + OSM) ---
+
+
+class TileProvider:
+    """Serves OpenStreetMap PNG tiles from local tile directory, .mbtiles, disk cache, or online OSM."""
+
+    def __init__(self, tile_dir: str = str(DEFAULT_TILE_DIR)) -> None:
+        self._lock = threading.Lock()
+        self._tile_dir = Path(os.path.expanduser(tile_dir))
+        self._cache_dir = CACHE_DIR / "tiles"
+        self._mem: "OrderedDict[Tuple[int, int, int], Optional[bytes]]" = OrderedDict()
+        self._max_mem = 180
+        self._mbtiles_files: List[Path] = []
+        self._scan_mbtiles()
+
+    def set_tile_dir(self, tile_dir: str) -> None:
+        new_path = Path(os.path.expanduser(tile_dir or str(DEFAULT_TILE_DIR)))
+        if new_path != self._tile_dir:
+            with self._lock:
+                self._tile_dir = new_path
+                self._mem.clear()
+                self._scan_mbtiles()
+
+    def _scan_mbtiles(self) -> None:
+        self._mbtiles_files = []
+        try:
+            if self._tile_dir.exists():
+                self._mbtiles_files = sorted(self._tile_dir.glob("*.mbtiles"))
+        except Exception:
+            pass
+
+    def _read_mbtiles(self, z: int, x: int, y: int) -> Optional[bytes]:
+        if not self._mbtiles_files:
+            return None
+        tms_y = (1 << z) - 1 - y
+        for db_path in self._mbtiles_files:
+            try:
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.5)
+                try:
+                    cur = conn.execute(
+                        "SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=? LIMIT 1",
+                        (z, x, tms_y),
+                    )
+                    row = cur.fetchone()
+                    if row and row[0]:
+                        return bytes(row[0])
+                finally:
+                    conn.close()
+            except Exception:
+                continue
+        return None
+
+    def get_tile(self, z: int, x: int, y: int) -> Optional[bytes]:
+        if not (0 <= z <= 18):
+            return None
+        n = 1 << z
+        if not (0 <= x < n and 0 <= y < n):
+            return None
+        key = (z, x, y)
+        with self._lock:
+            if key in self._mem:
+                self._mem.move_to_end(key)
+                return self._mem[key]
+
+        data: Optional[bytes] = None
+        # 1. User offline tile directory {z}/{x}/{y}.png (or .jpg/.webp)
+        for ext in ("png", "jpg", "webp"):
+            p = self._tile_dir / str(z) / str(x) / f"{y}.{ext}"
+            if p.is_file():
+                try:
+                    data = p.read_bytes()
+                    break
+                except Exception:
+                    pass
+
+        # 2. Local .mbtiles archive inside tile_dir
+        if data is None:
+            data = self._read_mbtiles(z, x, y)
+
+        # 3. Disk cache (~/.cache/uconsole-adsb-radar/tiles)
+        cache_p = self._cache_dir / str(z) / str(x) / f"{y}.png"
+        if data is None and cache_p.is_file():
+            try:
+                data = cache_p.read_bytes()
+            except Exception:
+                pass
+
+        # 4. Online OpenStreetMap tile fetch
+        if data is None:
+            url = f"https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+            headers = {
+                "User-Agent": "uConsole-ADSB-Radar/1.4 (+https://github.com/MajorFinding/uconsole-adsb-radar)"
+            }
+            try:
+                if requests is not None:
+                    resp = requests.get(url, headers=headers, timeout=4.5)
+                    if resp.status_code == 200 and resp.content:
+                        data = resp.content
+                else:
+                    req = urllib.request.Request(url, headers=headers)
+                    with urllib.request.urlopen(req, timeout=4.5) as fh:
+                        data = fh.read()
+                if data:
+                    try:
+                        cache_p.parent.mkdir(parents=True, exist_ok=True)
+                        cache_p.write_bytes(data)
+                    except Exception:
+                        pass
+            except Exception:
+                data = None
+
+        with self._lock:
+            self._mem[key] = data
+            self._mem.move_to_end(key)
+            while len(self._mem) > self._max_mem:
+                self._mem.popitem(last=False)
+        return data
+
+
+def fetch_aircraft_details(ac: Aircraft) -> Dict[str, Any]:
+    """Queries official Planespotters.net Public Photo API + hexdb.io metadata (RAM only)."""
+    icao = ac.icao.strip().upper()
+    out: Dict[str, Any] = {
+        "icao": icao,
+        "registration": ac.registration,
+        "type_full": ac.aircraft_type,
+        "operator": "",
+        "manufacturer": "",
+        "route": "",
+        "photo_bytes": None,
+        "photographer": "",
+        "photo_link": f"https://www.planespotters.net/hex/{icao.lower()}",
+        "error": "",
+    }
+    headers = {
+        "User-Agent": "uConsole-ADSB-Radar/1.4 (+https://github.com/MajorFinding/uconsole-adsb-radar)"
+    }
+    # 1. Planespotters.net public photo API
+    try:
+        ps_data = fetch_json_url(
+            f"https://api.planespotters.net/pub/photos/hex/{urllib.parse.quote(icao.lower())}",
+            timeout=5.5,
+        )
+        photos = ps_data.get("photos") or []
+        if photos and isinstance(photos[0], dict):
+            p0 = photos[0]
+            out["photographer"] = str(p0.get("photographer") or "")
+            if p0.get("link"):
+                out["photo_link"] = str(p0["link"])
+            img_url = (
+                (p0.get("thumbnail_large") or {}).get("src")
+                or (p0.get("thumbnail") or {}).get("src")
+            )
+            if img_url:
+                if requests is not None:
+                    r = requests.get(img_url, headers=headers, timeout=6.0)
+                    if r.status_code == 200:
+                        out["photo_bytes"] = r.content
+                else:
+                    req = urllib.request.Request(img_url, headers=headers)
+                    with urllib.request.urlopen(req, timeout=6.0) as fh:
+                        out["photo_bytes"] = fh.read()
+    except Exception:
+        pass
+
+    # 2. hexdb.io aircraft registry metadata
+    try:
+        hdata = fetch_json_url(
+            f"https://hexdb.io/api/v1/aircraft/{urllib.parse.quote(icao.lower())}",
+            timeout=4.5,
+        )
+        if isinstance(hdata, dict):
+            if hdata.get("Registration"):
+                out["registration"] = str(hdata["Registration"])
+            if hdata.get("RegisteredOwners"):
+                out["operator"] = str(hdata["RegisteredOwners"])
+            if hdata.get("Manufacturer"):
+                out["manufacturer"] = str(hdata["Manufacturer"])
+            t_parts = [str(hdata.get("Type") or "").strip(), str(hdata.get("ICAOTypeCode") or "").strip()]
+            t_str = " · ".join(x for x in t_parts if x)
+            if t_str:
+                out["type_full"] = t_str
+    except Exception:
+        pass
+
+    # 3. hexdb.io callsign route
+    if ac.callsign and len(ac.callsign) >= 4:
+        try:
+            rdata = fetch_json_url(
+                f"https://hexdb.io/api/v1/route/icao/{urllib.parse.quote(ac.callsign.strip().upper())}",
+                timeout=4.0,
+            )
+            if isinstance(rdata, dict) and rdata.get("route"):
+                out["route"] = str(rdata["route"])
+        except Exception:
+            pass
+
+    return out
+
+
+
+# --- Built-in Zero-Dependency 4-Section Local Browser Settings UI (:8088) ---
+
+WEB_UI_HTML = r"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>uConsole ADS-B Radar — Settings</title>
 <style>
-  body { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background:#070a0f; color:#e2e8f0; margin:0; padding:24px; }
-  .wrap { max-width:940px; margin:0 auto; }
-  h1 { font-size:20px; color:#4ade80; margin:0 0 6px; }
-  p.sub { color:#94a3b8; font-size:12px; margin:0 0 20px; }
-  .card { background:#0d131d; border:1px solid #1e293b; padding:16px; margin-bottom:16px; }
-  h2 { font-size:13px; color:#7ce39b; margin:0 0 12px; text-transform:uppercase; }
-  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:10px; }
-  label { display:block; font-size:11px; color:#94a3b8; margin-bottom:4px; }
-  input, select { width:100%; box-sizing:border-box; background:#070a0f; color:#e2e8f0; border:1px solid #334155; padding:7px 8px; font-family:inherit; font-size:12px; }
-  .checks { display:flex; flex-wrap:wrap; gap:16px; margin-top:10px; font-size:12px; }
-  .checks label { display:flex; align-items:center; gap:6px; color:#cbd5e1; margin:0; }
-  .checks input { width:auto; }
-  button { background:#13311b; color:#4ade80; border:1px solid #4ade80; padding:7px 14px; cursor:pointer; font-family:inherit; font-size:12px; font-weight:600; }
-  button.sec { background:#0f172a; color:#cbd5e1; border-color:#334155; }
-  button.del { background:#1f1215; color:#f87171; border-color:#7f1d1d; padding:4px 8px; }
-  table { width:100%; border-collapse:collapse; font-size:12px; margin-top:10px; }
-  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid #1e293b; }
-  th { color:#94a3b8; font-size:11px; }
-  .row-actions { display:flex; gap:6px; justify-content:flex-end; }
-  #msg { color:#4ade80; font-size:12px; margin-left:12px; }
+  :root {
+    --bg:#0b111c; --sidebar:#080d17; --card:#101929; --card2:#142034;
+    --border:#22324d; --accent:#4ea1ff; --green:#4ade80; --text:#e6eef8; --muted:#8fa3bf;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background:var(--bg); color:var(--text); display:flex; min-height:100vh; font-size:13px; }
+  aside { width:220px; background:var(--sidebar); border-right:1px solid var(--border); padding:16px 12px; display:flex; flex-direction:column; gap:6px; flex-shrink:0; }
+  .brand { font-weight:700; font-size:15px; color:var(--text); padding:4px 8px 2px; display:flex; align-items:center; gap:8px; }
+  .brand-dot { width:10px; height:10px; border-radius:50%; background:var(--green); display:inline-block; }
+  .nav-cap { font-size:10px; letter-spacing:.08em; color:var(--muted); padding:10px 8px 4px; text-transform:uppercase; }
+  .nav-btn { width:100%; text-align:left; background:transparent; color:var(--muted); border:1px solid transparent; padding:9px 10px; border-radius:6px; cursor:pointer; font-size:13px; font-weight:500; }
+  .nav-btn:hover { background:#111c2f; color:var(--text); }
+  .nav-btn.active { background:#182742; color:#fff; border-color:#2e4873; }
+  .side-foot { margin-top:auto; padding:8px; font-size:11px; color:var(--muted); border-top:1px solid var(--border); }
+  .side-foot a { color:var(--muted); text-decoration:none; }
+  main { flex:1; display:flex; flex-direction:column; min-width:0; }
+  header { display:flex; align-items:center; justify-content:space-between; padding:12px 20px; border-bottom:1px solid var(--border); background:#0d1524; gap:12px; flex-wrap:wrap; }
+  .hdr-title { font-size:16px; font-weight:700; }
+  .hdr-sub { font-size:12px; color:var(--muted); margin-top:2px; }
+  .hdr-actions { display:flex; align-items:center; gap:10px; }
+  .status-badge { font-size:11px; padding:4px 10px; border-radius:4px; background:#0f281d; color:var(--green); border:1px solid #1e5c3e; }
+  .btn-primary { background:#63a4ff; color:#061121; border:none; padding:8px 16px; border-radius:6px; font-weight:700; cursor:pointer; font-size:13px; }
+  .btn-primary:hover { background:#7db5ff; }
+  .btn-sec { background:#152238; color:var(--text); border:1px solid var(--border); padding:7px 12px; border-radius:6px; cursor:pointer; font-size:12px; font-weight:600; }
+  .btn-sec:hover { border-color:var(--accent); }
+  .btn-del { background:#2a1419; color:#f87171; border:1px solid #6b212a; padding:4px 9px; border-radius:5px; cursor:pointer; font-size:11px; font-weight:600; }
+  .content { padding:18px 22px 28px; max-width:1180px; width:100%; }
+  .section { display:none; }
+  .section.active { display:block; }
+  .panel { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:16px; margin-bottom:16px; }
+  .panel h2 { margin:0 0 12px; font-size:13px; text-transform:uppercase; letter-spacing:.05em; color:#9ec5ff; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:12px; }
+  .grid-2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  .loc-split { display:grid; grid-template-columns:minmax(320px, 430px) 1fr; gap:16px; align-items:start; }
+  @media (max-width: 900px) { .loc-split { grid-template-columns:1fr; } aside { width:175px; } }
+  label { display:block; font-size:11px; color:var(--muted); margin-bottom:4px; font-weight:600; }
+  input[type=text], input[type=number], select { width:100%; background:#0a101b; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:8px 10px; font-size:13px; font-family:inherit; }
+  input:focus, select:focus { outline:none; border-color:var(--accent); }
+  .checks { display:flex; flex-wrap:wrap; gap:14px 20px; margin-top:12px; }
+  .checks label { display:flex; align-items:center; gap:7px; color:var(--text); margin:0; font-weight:500; font-size:13px; cursor:pointer; }
+  .slider-row { display:flex; align-items:center; gap:12px; }
+  .slider-row input[type=range] { flex:1; accent-color:var(--accent); cursor:pointer; }
+  .slider-val { min-width:44px; text-align:right; font-family:ui-monospace,monospace; color:var(--green); font-weight:700; }
+  .radio-card { background:var(--card2); border:1px solid var(--border); border-radius:8px; padding:13px; cursor:pointer; transition:border-color .15s, background .15s; position:relative; }
+  .radio-card:hover { border-color:#446899; }
+  .radio-card.selected { border-color:var(--accent); background:#13243f; box-shadow:inset 0 0 0 1px rgba(78,161,255,.35); }
+  .rc-top { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+  .rc-title { font-weight:700; font-size:14px; color:#fff; }
+  .rc-radio { width:14px; height:14px; border-radius:50%; border:2px solid var(--muted); flex-shrink:0; }
+  .radio-card.selected .rc-radio { border-color:var(--accent); background:var(--accent); box-shadow:inset 0 0 0 3px #13243f; }
+  .rc-desc { font-size:12px; color:var(--muted); margin:5px 0 8px; line-height:1.35; }
+  .tags { display:flex; flex-wrap:wrap; gap:5px; }
+  .tag { font-size:10px; padding:2px 7px; border-radius:4px; background:#0d1a30; border:1px solid #2a4572; color:#8fc1ff; }
+  table { width:100%; border-collapse:collapse; margin-top:10px; font-size:12px; }
+  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--border); }
+  th { color:var(--muted); font-size:11px; text-transform:uppercase; }
+  .row-act { display:flex; gap:6px; justify-content:flex-end; }
+  .search-bar { display:flex; gap:8px; margin-bottom:10px; flex-wrap:wrap; }
+  .search-bar input { flex:1; min-width:200px; }
+  .search-results { max-height:230px; overflow:auto; border:1px solid var(--border); border-radius:6px; background:#0a101b; margin-bottom:12px; }
+  .sr-item { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:8px 10px; border-bottom:1px solid #172338; }
+  .sr-item:last-child { border-bottom:none; }
+  .map-wrap { position:relative; border:1px solid var(--border); border-radius:8px; overflow:hidden; background:#09111c; }
+  #osmCanvas { display:block; width:100%; height:370px; cursor:crosshair; }
+  .map-ctrl { position:absolute; top:10px; left:10px; display:flex; flex-direction:column; gap:4px; }
+  .map-ctrl button { width:28px; height:28px; background:#0f172a; color:#fff; border:1px solid #334155; border-radius:4px; cursor:pointer; font-weight:700; font-size:15px; }
+  .map-coords { font-family:ui-monospace,monospace; font-size:12px; color:#9ec5ff; background:#0a101b; border:1px solid var(--border); padding:6px 10px; border-radius:6px; }
+  .hint { font-size:11px; color:var(--muted); margin-top:6px; line-height:1.4; }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <h1>uConsole ADS-B Radar — Browser Settings UI</h1>
-  <p class="sub">Live configuration portal for ~/.config/uconsole-adsb-radar/config.json. Changes reload immediately in the PyQt6 radar window.</p>
-
-  <div class="card">
-    <h2>Station, Units, Font &amp; Display</h2>
-    <div class="grid">
-      <div><label>Language</label><select id="language"><option value="en">English</option><option value="de">Deutsch</option></select></div>
-      <div><label>Measurement Units</label><select id="units"><option value="aviation">Aviation (ft / kt / NM)</option><option value="metric">Metric (m / km/h / km)</option></select></div>
-      <div><label>UI Font Size (5&quot; uConsole)</label><select id="font_size_offset"><option value="0">Compact (0 pt)</option><option value="1">Small (+1 pt)</option><option value="2">Medium (+2 pt)</option><option value="3">Large (+3 pt · uConsole)</option><option value="4">Extra Large (+4 pt)</option></select></div>
-      <div><label>Mode</label><select id="mode"><option value="online">Online (Open APIs)</option><option value="local">Local (AIO v2 SDR)</option><option value="demo">Demo</option></select></div>
-      <div><label>Center Label</label><input id="center_label"/></div>
-      <div><label>Latitude</label><input id="center_lat" type="number" step="0.0001"/></div>
-      <div><label>Longitude</label><input id="center_lon" type="number" step="0.0001"/></div>
-      <div><label>Weather ICAO (empty = auto)</label><input id="weather_icao" placeholder="Auto (nearest / center)" maxlength="4"/></div>
-      <div><label>Online Poll (sec)</label><input id="poll_interval_sec" type="number" min="5" max="30"/></div>
-    </div>
-    <div class="checks">
-      <label><input type="checkbox" id="show_airports"/> Show Airports &amp; Runways</label>
-      <label><input type="checkbox" id="show_weather"/> Show Airport Weather (METAR)</label>
-      <label><input type="checkbox" id="show_coastlines"/> Show Coastlines</label>
-      <label><input type="checkbox" id="show_sweep"/> Radar Sweep</label>
-      <label><input type="checkbox" id="aiov2_sdr_control"/> AIO v2 Hook (aiov2_ctl SDR on/off)</label>
-    </div>
+<aside>
+  <div class="brand"><span class="brand-dot"></span> ADS-B Radar</div>
+  <div class="nav-cap">Configuration</div>
+  <button type="button" class="nav-btn active" data-sec="general" onclick="showSec('general')">General</button>
+  <button type="button" class="nav-btn" data-sec="airports" onclick="showSec('airports')">Custom Airport &amp; Runway</button>
+  <button type="button" class="nav-btn" data-sec="sources" onclick="showSec('sources')">Data Sources</button>
+  <button type="button" class="nav-btn" data-sec="location" onclick="showSec('location')">Location</button>
+  <div class="side-foot">
+    uConsole CM5 + AIO v2<br/>
+    <a href="https://github.com/MajorFinding/uconsole-adsb-radar" target="_blank" rel="noreferrer">MajorFinding/uconsole-adsb-radar</a>
   </div>
+</aside>
 
-  <div class="card">
-    <h2>Local SDR Feed (readsb / Beast TCP)</h2>
-    <div class="grid">
-      <div><label>Feed Type</label><select id="local_feed_type"><option value="json">readsb / dump1090 aircraft.json</option><option value="beast">Mode-S Beast TCP (30005)</option></select></div>
-      <div><label>Local JSON URL / Path</label><input id="local_json_url"/></div>
-      <div><label>Beast Host</label><input id="local_beast_host"/></div>
-      <div><label>Beast Port</label><input id="local_beast_port" type="number"/></div>
-    </div>
-  </div>
-
-  <div class="card">
-    <h2>Custom Airports &amp; Runways</h2>
-    <div class="grid">
-      <div><label>ICAO</label><input id="a_icao" placeholder="LOWI"/></div>
-      <div><label>Name / City</label><input id="a_name" placeholder="Innsbruck"/></div>
-      <div><label>Latitude</label><input id="a_lat" placeholder="47.2602"/></div>
-      <div><label>Longitude</label><input id="a_lon" placeholder="11.3440"/></div>
-      <div><label>Runway Headings (deg)</label><input id="a_hdg" placeholder="78, 160"/></div>
-      <div><label>Runway Length (NM)</label><input id="a_len" value="1.80"/></div>
-    </div>
-    <div style="margin-top:10px;display:flex;gap:8px;">
-      <button type="button" onclick="addAirport()">Add / Update Airport</button>
-      <button type="button" class="sec" onclick="resetDefaults()">Reset Default Airports</button>
-    </div>
-    <table>
-      <thead><tr><th>ICAO</th><th>Name</th><th>Coordinates</th><th>Runways</th><th style="text-align:right">Actions</th></tr></thead>
-      <tbody id="apt_body"></tbody>
-    </table>
-  </div>
-
-  <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
+<main>
+  <header>
     <div>
-      <button type="button" onclick="saveAll()">Save &amp; Apply to Radar</button>
-      <span id="msg"></span>
+      <div class="hdr-title" id="hdr_title">General Settings</div>
+      <div class="hdr-sub" id="hdr_sub">Station units, 5&quot; uConsole font size, airport METAR weather, and OpenStreetMap radar underlay.</div>
     </div>
-    <a href="https://github.com/MajorFinding/uconsole-adsb-radar" target="_blank" rel="noreferrer" style="color:#64748b;font-size:11px;text-decoration:none;">github.com/MajorFinding/uconsole-adsb-radar</a>
+    <div class="hdr-actions">
+      <span class="status-badge" id="save_badge">Loaded</span>
+      <button type="button" class="btn-primary" onclick="saveAll()">Save &amp; Apply</button>
+    </div>
+  </header>
+
+  <div class="content">
+    <!-- SECTION 1: GENERAL -->
+    <section id="sec-general" class="section active">
+      <div class="panel">
+        <h2>Station, Units, Font &amp; Display</h2>
+        <div class="grid">
+          <div><label>Language / Sprache</label><select id="language"><option value="en">English (Default)</option><option value="de">Deutsch</option></select></div>
+          <div><label>Measurement Units</label><select id="units"><option value="aviation">Aviation (ft / kt / NM)</option><option value="metric">Metric (m / km/h / km)</option></select></div>
+          <div><label>UI Font Size (5&quot; uConsole)</label><select id="font_size_offset"><option value="0">Compact (0 pt)</option><option value="1">Small (+1 pt)</option><option value="2">Medium (+2 pt)</option><option value="3">Large (+3 pt · uConsole)</option><option value="4">Extra Large (+4 pt)</option></select></div>
+          <div><label>Online Poll Interval (sec)</label><input id="poll_interval_sec" type="number" min="5" max="30"/></div>
+          <div><label>Station Label</label><input id="center_label" type="text" maxlength="12"/></div>
+          <div><label>Weather ICAO (empty = auto)</label><input id="weather_icao" type="text" maxlength="4" placeholder="Auto (nearest / center)"/></div>
+        </div>
+        <div class="checks">
+          <label><input type="checkbox" id="show_airports"/> Show Airports &amp; Runways</label>
+          <label><input type="checkbox" id="show_weather"/> Show Airport Weather (METAR) [W]</label>
+          <label><input type="checkbox" id="show_coastlines"/> Show Vector Coastlines</label>
+          <label><input type="checkbox" id="show_sweep"/> Radar Sweep Animation</label>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>OpenStreetMap Radar Map Underlay</h2>
+        <div class="checks" style="margin-top:0;margin-bottom:12px;">
+          <label><input type="checkbox" id="show_map_underlay"/> Show OpenStreetMap Map Underlay on Radar Scope [B]</label>
+        </div>
+        <div class="grid">
+          <div>
+            <label>Map Opacity (0–100%)</label>
+            <div class="slider-row">
+              <input id="map_opacity" type="range" min="0" max="100" value="45" oninput="document.getElementById('map_opacity_val').textContent=this.value+'%'"/>
+              <span class="slider-val" id="map_opacity_val">45%</span>
+            </div>
+          </div>
+          <div>
+            <label>Map Visual Style</label>
+            <select id="map_style">
+              <option value="dark-atc">Dark ATC Tint (recommended)</option>
+              <option value="osm">Original OpenStreetMap</option>
+            </select>
+          </div>
+          <div>
+            <label>Offline Tile Folder ({z}/{x}/{y}.png or *.mbtiles)</label>
+            <input id="map_tile_dir" type="text"/>
+          </div>
+        </div>
+        <div class="hint">Put offline Slippy-Map tiles (<code>z/x/y.png</code>) or any <code>.mbtiles</code> file into the folder above for 100% offline map rendering (both on the radar scope and on the Location map). Online tiles are fetched automatically when Wi-Fi is active.</div>
+      </div>
+
+      <div class="panel">
+        <h2>Web UI Server</h2>
+        <div class="grid">
+          <div>
+            <label>Bind Interface</label>
+            <select id="web_ui_host">
+              <option value="127.0.0.1">Localhost only (127.0.0.1 + ::1)</option>
+              <option value="0.0.0.0">LAN + Localhost (0.0.0.0)</option>
+            </select>
+          </div>
+          <div><label>Port</label><input id="web_ui_port" type="number" min="1024" max="65535"/></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 2: CUSTOM AIRPORT & RUNWAY -->
+    <section id="sec-airports" class="section">
+      <div class="panel">
+        <h2>Search Airports &amp; Runways by City, Name, ICAO or IATA</h2>
+        <div class="search-bar">
+          <input id="apt_search_q" type="text" placeholder="e.g. Vienna, Innsbruck, Munich, London, LOWW..." onkeydown="if(event.key==='Enter')searchAirports()"/>
+          <button type="button" class="btn-primary" onclick="searchAirports()">Search</button>
+          <button type="button" class="btn-sec" id="btn_dl_db" onclick="downloadOurAirports()">Download Full World DB (~/.cache)</button>
+        </div>
+        <div id="apt_search_msg" class="hint" style="margin-bottom:8px;"></div>
+        <div id="apt_search_results" class="search-results" style="display:none;"></div>
+
+        <h2 style="margin-top:16px;">Manual Add / Edit Airport</h2>
+        <div class="grid">
+          <div><label>ICAO</label><input id="a_icao" type="text" placeholder="LOWI"/></div>
+          <div><label>Name / City</label><input id="a_name" type="text" placeholder="Innsbruck"/></div>
+          <div><label>Latitude</label><input id="a_lat" type="text" placeholder="47.2602"/></div>
+          <div><label>Longitude</label><input id="a_lon" type="text" placeholder="11.3440"/></div>
+          <div><label>Runway Headings (deg)</label><input id="a_hdg" type="text" placeholder="78, 160"/></div>
+          <div><label>Runway Length (NM)</label><input id="a_len" type="text" value="1.80"/></div>
+        </div>
+        <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="btn-sec" onclick="addManualAirport()">Add / Update Airport</button>
+          <button type="button" class="btn-sec" onclick="resetDefaultAirports()">Reset Default Airports</button>
+        </div>
+
+        <table>
+          <thead><tr><th>ICAO</th><th>Name</th><th>Coordinates</th><th>Runways</th><th style="text-align:right">Actions</th></tr></thead>
+          <tbody id="apt_body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- SECTION 3: DATA SOURCES -->
+    <section id="sec-sources" class="section">
+      <div class="panel">
+        <h2>Live Traffic Feed</h2>
+        <div class="grid-2">
+          <div class="radio-card" id="src-airplanes.live" onclick="selectDataSource('online','airplanes.live')">
+            <div class="rc-top"><span class="rc-title">Airplanes.live</span><span class="rc-radio"></span></div>
+            <div class="rc-desc">Primary public aircraft feed using the point query endpoint. No API key required.</div>
+            <div class="tags"><span class="tag">Internet</span><span class="tag">Range query</span><span class="tag">No key</span></div>
+          </div>
+          <div class="radio-card" id="src-adsb.lol" onclick="selectDataSource('online','adsb.lol')">
+            <div class="rc-top"><span class="rc-title">ADSB.lol</span><span class="rc-radio"></span></div>
+            <div class="rc-desc">Open community feed using latitude, longitude and distance endpoint.</div>
+            <div class="tags"><span class="tag">Internet</span><span class="tag">Range query</span><span class="tag">No key</span></div>
+          </div>
+          <div class="radio-card" id="src-adsb.fi" onclick="selectDataSource('online','adsb.fi')">
+            <div class="rc-top"><span class="rc-title">ADSB.fi</span><span class="rc-radio"></span></div>
+            <div class="rc-desc">Optional open data feed using the ADSB.fi latitude, longitude and distance API.</div>
+            <div class="tags"><span class="tag">Internet</span><span class="tag">Open data</span><span class="tag">No key</span></div>
+          </div>
+          <div class="radio-card" id="src-local" onclick="selectDataSource('local', cfg.online_source || 'airplanes.live')">
+            <div class="rc-top"><span class="rc-title">Local SDR receiver</span><span class="rc-radio"></span></div>
+            <div class="rc-desc">Read your local AIO v2 RTL-SDR via Beast TCP (:30005) or dump1090/readsb aircraft.json.</div>
+            <div class="tags"><span class="tag">AIO v2 SDR</span><span class="tag">Beast :30005</span><span class="tag">aircraft.json</span></div>
+          </div>
+        </div>
+        <div class="checks">
+          <label><input type="checkbox" id="online_auto_fallback"/> Auto-fallback to other open online APIs if selected feed is unreachable</label>
+          <label><input type="checkbox" id="demo_mode_chk" onchange="if(this.checked){cfg.mode='demo';syncSourceCards();}else{cfg.mode='online';syncSourceCards();}"/> Offline Demo Traffic Simulator</label>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>Local SDR Receiver &amp; AIO v2 Hardware Control (Zero-Autostart)</h2>
+        <div class="grid">
+          <div>
+            <label>Local Feed Protocol</label>
+            <select id="local_feed_type">
+              <option value="beast">Mode-S Beast TCP (Port 30005)</option>
+              <option value="json">readsb / dump1090 aircraft.json</option>
+            </select>
+          </div>
+          <div><label>Local aircraft.json URL / Path</label><input id="local_json_url" type="text"/></div>
+          <div><label>Beast TCP Host</label><input id="local_beast_host" type="text"/></div>
+          <div><label>Beast TCP Port</label><input id="local_beast_port" type="number" min="1" max="65535"/></div>
+        </div>
+        <div class="checks">
+          <label><input type="checkbox" id="local_auto_launch_decoder"/> Auto-launch readsb / dump1090 on demand when Local mode is active</label>
+          <label><input type="checkbox" id="aiov2_sdr_control"/> AIO v2 SDR Power Hook (<code>aiov2_ctl SDR on/off</code> + 2s USB wait)</label>
+          <label><input type="checkbox" id="aiov2_gps_control"/> AIO v2 GPS Power Hook (<code>aiov2_ctl GPS on</code> + Polkit gpsd / NMEA)</label>
+        </div>
+        <div class="hint">Note: <code>ak-rex/adsb-radar</code> is a standalone GUI app and does not expose <code>:8080/data/aircraft.json</code>. For Local SDR inside this app, install <code>readsb</code> (<code>sudo apt install readsb</code>) — with Zero-Autostart enabled it launches automatically only when you switch to Local mode.</div>
+      </div>
+    </section>
+
+    <!-- SECTION 4: LOCATION -->
+    <section id="sec-location" class="section">
+      <div class="loc-split">
+        <div class="panel">
+          <h2>Radar Centre Source</h2>
+          <div class="grid-2" style="margin-bottom:14px;">
+            <div class="radio-card" id="loc-manual" onclick="selectLocSource('manual')">
+              <div class="rc-top"><span class="rc-title">Manual</span><span class="rc-radio"></span></div>
+              <div class="rc-desc">Click the map or enter exact coordinates.</div>
+            </div>
+            <div class="radio-card" id="loc-gps" onclick="selectLocSource('gps')">
+              <div class="rc-top"><span class="rc-title">uConsole GPS</span><span class="rc-radio"></span></div>
+              <div class="rc-desc">Use AIO v2 internal GPS (gpsd / UART NMEA).</div>
+            </div>
+            <div class="radio-card" id="loc-airport" onclick="selectLocSource('airport')">
+              <div class="rc-top"><span class="rc-title">Airport</span><span class="rc-radio"></span></div>
+              <div class="rc-desc">Search by ICAO / IATA code or airport name.</div>
+            </div>
+            <div class="radio-card" id="loc-place" onclick="selectLocSource('place')">
+              <div class="rc-top"><span class="rc-title">Place search</span><span class="rc-radio"></span></div>
+              <div class="rc-desc">Find any town, city, or named place.</div>
+            </div>
+          </div>
+
+          <div id="loc-sub-gps" style="display:none;margin-bottom:12px;">
+            <button type="button" class="btn-primary" onclick="queryUconsoleGps()">Read Current uConsole GPS Fix</button>
+            <div id="gps_status_msg" class="hint"></div>
+          </div>
+
+          <div id="loc-sub-airport" style="display:none;margin-bottom:12px;">
+            <div class="search-bar">
+              <input id="loc_apt_q" type="text" placeholder="ICAO / IATA (e.g. LOWW, EDDF, VIE)..." onkeydown="if(event.key==='Enter')searchLocAirport()"/>
+              <button type="button" class="btn-sec" onclick="searchLocAirport()">Search</button>
+            </div>
+            <div id="loc_apt_res" class="search-results" style="display:none;"></div>
+          </div>
+
+          <div id="loc-sub-place" style="display:none;margin-bottom:12px;">
+            <div class="search-bar">
+              <input id="loc_place_q" type="text" placeholder="City or town (e.g. Vienna, Zurich)..." onkeydown="if(event.key==='Enter')searchPlace()"/>
+              <button type="button" class="btn-sec" onclick="searchPlace()">Search</button>
+            </div>
+            <div id="loc_place_res" class="search-results" style="display:none;"></div>
+          </div>
+
+          <div class="grid-2">
+            <div><label>Latitude</label><input id="center_lat" type="number" step="0.0001" oninput="onCoordInputsChanged()"/></div>
+            <div><label>Longitude</label><input id="center_lon" type="number" step="0.0001" oninput="onCoordInputsChanged()"/></div>
+          </div>
+          <div style="margin-top:12px;">
+            <label>Startup Range</label>
+            <select id="startup_range_nm">
+              <option value="10">10 NM (19 km)</option>
+              <option value="25">25 NM (46 km)</option>
+              <option value="50">50 NM (93 km)</option>
+              <option value="100">100 NM (185 km)</option>
+              <option value="200">200 NM (370 km)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap;">
+            <div>
+              <h2 style="margin:0;">Selected Radar Centre</h2>
+              <div class="hint" style="margin-top:2px;">Click anywhere on the map to set position · Drag to pan · Scroll or +/- to zoom</div>
+            </div>
+            <div class="map-coords" id="map_coord_box">50.0379, 8.5622</div>
+          </div>
+          <div class="map-wrap">
+            <canvas id="osmCanvas" width="640" height="370"></canvas>
+            <div class="map-ctrl">
+              <button type="button" onclick="zoomMap(1)">+</button>
+              <button type="button" onclick="zoomMap(-1)">−</button>
+            </div>
+          </div>
+          <div class="hint">Tiles served via <code>/tiles/{z}/{x}/{y}.png</code> (local offline folder / <code>.mbtiles</code> first, then OpenStreetMap). © OpenStreetMap contributors.</div>
+        </div>
+      </div>
+    </section>
   </div>
-</div>
+</main>
+
 <script>
 let cfg = {};
+const SEC_META = {
+  general: ['General Settings', 'Station units, 5" uConsole font size, METAR weather, and OpenStreetMap radar underlay.'],
+  airports: ['Custom Airport & Runway', 'Search airports with runways by city or ICAO, or manage custom entries saved in config.json.'],
+  sources: ['Data Sources', 'Choose your live online ADS-B feed or local AIO v2 SDR receiver (Zero-Autostart).'],
+  location: ['Radar Centre & Startup Range', 'Pick coordinates on OpenStreetMap, read uConsole GPS, or search an airport or city.'],
+};
+
+function showSec(id) {
+  document.querySelectorAll('.section').forEach(s => s.classList.remove('active'));
+  document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.sec === id));
+  document.getElementById('sec-' + id).classList.add('active');
+  const m = SEC_META[id] || SEC_META.general;
+  document.getElementById('hdr_title').textContent = m[0];
+  document.getElementById('hdr_sub').textContent = m[1];
+  if (id === 'location') { resizeMapCanvas(); drawMap(); }
+}
+
 async function loadCfg() {
   const res = await fetch('/api/config', { cache: 'no-store' });
   cfg = await res.json();
-  for (const k of ['language','units','font_size_offset','mode','center_label','center_lat','center_lon','weather_icao','poll_interval_sec','local_feed_type','local_json_url','local_beast_host','local_beast_port']) {
+  for (const k of ['language','units','font_size_offset','center_label','center_lat','center_lon','weather_icao','poll_interval_sec','local_feed_type','local_json_url','local_beast_host','local_beast_port','map_style','map_tile_dir','web_ui_host','web_ui_port','startup_range_nm']) {
     const el = document.getElementById(k);
     if (el) el.value = cfg[k] ?? '';
   }
-  for (const k of ['show_airports','show_weather','show_coastlines','show_sweep','aiov2_sdr_control']) {
+  const op = Number.isFinite(Number(cfg.map_opacity)) ? Number(cfg.map_opacity) : 45;
+  document.getElementById('map_opacity').value = op;
+  document.getElementById('map_opacity_val').textContent = op + '%';
+  for (const k of ['show_airports','show_weather','show_coastlines','show_sweep','show_map_underlay','online_auto_fallback','local_auto_launch_decoder','aiov2_sdr_control','aiov2_gps_control']) {
     const el = document.getElementById(k);
     if (el) el.checked = Boolean(cfg[k]);
   }
+  document.getElementById('demo_mode_chk').checked = cfg.mode === 'demo';
+  syncSourceCards();
+  selectLocSource(cfg.location_source || 'manual', true);
   renderAirports();
+  setMapCenter(Number(cfg.center_lat) || 50.0379, Number(cfg.center_lon) || 8.5622);
 }
+
+function selectDataSource(mode, onlineSource) {
+  cfg.mode = mode;
+  if (onlineSource) cfg.online_source = onlineSource;
+  document.getElementById('demo_mode_chk').checked = false;
+  syncSourceCards();
+}
+
+function syncSourceCards() {
+  for (const id of ['airplanes.live','adsb.lol','adsb.fi','local']) {
+    const el = document.getElementById('src-' + id);
+    if (!el) continue;
+    const isSel = (cfg.mode === 'local' && id === 'local') || (cfg.mode === 'online' && cfg.online_source === id);
+    el.classList.toggle('selected', isSel);
+  }
+}
+
+function selectLocSource(src, silent) {
+  cfg.location_source = src;
+  for (const k of ['manual','gps','airport','place']) {
+    document.getElementById('loc-' + k).classList.toggle('selected', k === src);
+  }
+  document.getElementById('loc-sub-gps').style.display = src === 'gps' ? 'block' : 'none';
+  document.getElementById('loc-sub-airport').style.display = src === 'airport' ? 'block' : 'none';
+  document.getElementById('loc-sub-place').style.display = src === 'place' ? 'block' : 'none';
+}
+
 function renderAirports() {
   const tb = document.getElementById('apt_body');
   tb.textContent = '';
   for (const a of (cfg.airports || [])) {
     const tr = document.createElement('tr');
-    const rw = (a.runways || []).map(r => Math.round(r.heading_deg) + '° (' + r.length_nm.toFixed(1) + 'NM)').join(', ');
-    for (const txt of [a.icao, a.name, a.lat.toFixed(4) + ', ' + a.lon.toFixed(4), rw]) {
+    const rw = (a.runways || []).map(r => Math.round(r.heading_deg) + '° (' + Number(r.length_nm).toFixed(1) + 'NM)').join(', ');
+    for (const txt of [a.icao, a.name, Number(a.lat).toFixed(4) + ', ' + Number(a.lon).toFixed(4), rw]) {
       const td = document.createElement('td'); td.textContent = txt; tr.appendChild(td);
     }
     const tdAct = document.createElement('td');
-    tdAct.className = 'row-actions';
-    const bCen = document.createElement('button'); bCen.type='button'; bCen.className='sec'; bCen.textContent='Center';
+    tdAct.className = 'row-act';
+    const bCen = document.createElement('button'); bCen.type='button'; bCen.className='btn-sec'; bCen.textContent='Center';
     bCen.onclick = () => {
       document.getElementById('center_label').value = a.icao;
-      document.getElementById('center_lat').value = a.lat.toFixed(4);
-      document.getElementById('center_lon').value = a.lon.toFixed(4);
+      setCoords(a.lat, a.lon);
     };
-    const bDel = document.createElement('button'); bDel.type='button'; bDel.className='del'; bDel.textContent='Remove';
+    const bDel = document.createElement('button'); bDel.type='button'; bDel.className='btn-del'; bDel.textContent='Remove';
     bDel.onclick = () => { cfg.airports = cfg.airports.filter(x => x.icao !== a.icao); renderAirports(); };
     tdAct.appendChild(bCen); tdAct.appendChild(bDel);
     tr.appendChild(tdAct);
     tb.appendChild(tr);
   }
 }
-function addAirport() {
+
+async function searchAirports() {
+  const q = document.getElementById('apt_search_q').value.trim();
+  const box = document.getElementById('apt_search_results');
+  const msg = document.getElementById('apt_search_msg');
+  const res = await fetch('/api/airports/search?q=' + encodeURIComponent(q));
+  const list = await res.json();
+  box.textContent = '';
+  if (!list.length) {
+    box.style.display = 'none';
+    msg.textContent = 'No matching airports found. Try downloading the full world database (OurAirports) above.';
+    return;
+  }
+  msg.textContent = 'Found ' + list.length + ' airport(s). Click Save to add to your saved runways list.';
+  box.style.display = 'block';
+  for (const a of list) {
+    const row = document.createElement('div'); row.className = 'sr-item';
+    const info = document.createElement('div');
+    const rw = (a.runways || []).map(r => Math.round(r.heading_deg) + '°').join(', ');
+    info.innerHTML = '<b>' + a.icao + (a.iata ? '/' + a.iata : '') + '</b> — ' + a.name +
+      ' <span style="color:#8fa3bf">(' + (a.city || a.country || '') + ' · RWY ' + rw + ')</span>';
+    const acts = document.createElement('div'); acts.style.display='flex'; acts.style.gap='6px';
+    const bSave = document.createElement('button'); bSave.type='button'; bSave.className='btn-primary'; bSave.style.padding='4px 10px'; bSave.textContent='Save';
+    bSave.onclick = () => {
+      const entry = { icao: a.icao, name: a.name, lat: a.lat, lon: a.lon, runways: a.runways };
+      cfg.airports = [entry, ...(cfg.airports || []).filter(x => x.icao !== a.icao)];
+      renderAirports();
+      document.getElementById('save_badge').textContent = 'Unsaved';
+    };
+    const bCen = document.createElement('button'); bCen.type='button'; bCen.className='btn-sec'; bCen.style.padding='4px 8px'; bCen.textContent='Center';
+    bCen.onclick = () => { document.getElementById('center_label').value = a.icao; setCoords(a.lat, a.lon); };
+    acts.appendChild(bSave); acts.appendChild(bCen);
+    row.appendChild(info); row.appendChild(acts);
+    box.appendChild(row);
+  }
+}
+
+async function downloadOurAirports() {
+  const btn = document.getElementById('btn_dl_db');
+  const msg = document.getElementById('apt_search_msg');
+  btn.disabled = true;
+  msg.textContent = 'Downloading OurAirports global airports + runways CSV into ~/.cache/uconsole-adsb-radar/ ...';
+  try {
+    const res = await fetch('/api/airports/download-db', { method: 'POST' });
+    const data = await res.json();
+    msg.textContent = data.message || (data.ok ? 'Downloaded!' : 'Failed');
+  } catch (e) {
+    msg.textContent = 'Download error: ' + e;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function addManualAirport() {
   const icao = document.getElementById('a_icao').value.trim().toUpperCase().slice(0,6);
   const name = document.getElementById('a_name').value.trim() || icao;
   const lat = parseFloat(document.getElementById('a_lat').value);
   const lon = parseFloat(document.getElementById('a_lon').value);
   const len = Math.max(0.4, Math.min(4.0, parseFloat(document.getElementById('a_len').value) || 1.8));
   if (!icao || !Number.isFinite(lat) || !Number.isFinite(lon)) return;
-  const hdgs = document.getElementById('a_hdg').value.split(/[,\\s/]+/).map(Number).filter(Number.isFinite);
+  const hdgs = document.getElementById('a_hdg').value.split(/[,\s/]+/).map(Number).filter(Number.isFinite);
   const runways = (hdgs.length ? hdgs : [90]).map(h => ({ heading_deg: ((h % 360) + 360) % 360, length_nm: len }));
-  const entry = { icao, name, lat, lon, runways };
-  cfg.airports = [entry, ...(cfg.airports || []).filter(x => x.icao !== icao)];
+  cfg.airports = [{ icao, name, lat, lon, runways }, ...(cfg.airports || []).filter(x => x.icao !== icao)];
   renderAirports();
 }
-async function resetDefaults() {
+
+async function resetDefaultAirports() {
   const res = await fetch('/api/reset-airports', { method: 'POST' });
   cfg = await res.json();
   renderAirports();
 }
+
+async function queryUconsoleGps() {
+  const msg = document.getElementById('gps_status_msg');
+  msg.textContent = 'Querying uConsole AIO v2 GPS (enabling GPS rail if configured, reading gpsd / UART NMEA)...';
+  try {
+    const res = await fetch('/api/gps');
+    const data = await res.json();
+    msg.textContent = data.message || '';
+    if (data.ok && Number.isFinite(data.lat) && Number.isFinite(data.lon)) {
+      document.getElementById('center_label').value = 'GPS';
+      setCoords(data.lat, data.lon);
+    }
+  } catch (e) {
+    msg.textContent = 'GPS query error: ' + e;
+  }
+}
+
+async function searchLocAirport() {
+  const q = document.getElementById('loc_apt_q').value.trim();
+  const box = document.getElementById('loc_apt_res');
+  const res = await fetch('/api/airports/search?q=' + encodeURIComponent(q));
+  const list = await res.json();
+  box.textContent = '';
+  box.style.display = list.length ? 'block' : 'none';
+  for (const a of list.slice(0, 12)) {
+    const row = document.createElement('div'); row.className = 'sr-item';
+    const lbl = document.createElement('span'); lbl.textContent = a.icao + ' — ' + a.name + (a.city ? ' (' + a.city + ')' : '');
+    const btn = document.createElement('button'); btn.type='button'; btn.className='btn-sec'; btn.textContent='Use';
+    btn.onclick = () => {
+      document.getElementById('center_label').value = a.icao;
+      setCoords(a.lat, a.lon);
+    };
+    row.appendChild(lbl); row.appendChild(btn);
+    box.appendChild(row);
+  }
+}
+
+async function searchPlace() {
+  const q = document.getElementById('loc_place_q').value.trim();
+  if (!q) return;
+  const box = document.getElementById('loc_place_res');
+  box.style.display = 'block';
+  box.innerHTML = '<div class="sr-item">Searching OpenStreetMap Nominatim...</div>';
+  try {
+    const res = await fetch('/api/place/search?q=' + encodeURIComponent(q));
+    const list = await res.json();
+    box.textContent = '';
+    if (!list.length) { box.innerHTML = '<div class="sr-item">No places found (offline or unknown query).</div>'; return; }
+    for (const p of list) {
+      const row = document.createElement('div'); row.className = 'sr-item';
+      const lbl = document.createElement('span'); lbl.textContent = p.display_name;
+      const btn = document.createElement('button'); btn.type='button'; btn.className='btn-sec'; btn.textContent='Use';
+      btn.onclick = () => {
+        document.getElementById('center_label').value = (p.short_name || q).slice(0, 12).toUpperCase();
+        setCoords(p.lat, p.lon);
+      };
+      row.appendChild(lbl); row.appendChild(btn);
+      box.appendChild(row);
+    }
+  } catch (e) {
+    box.innerHTML = '<div class="sr-item">Place search unavailable offline.</div>';
+  }
+}
+
+// --- Zero-Dependency Interactive OpenStreetMap Canvas Slippy Map ---
+let mapLat = 50.0379, mapLon = 8.5622, pinLat = 50.0379, pinLon = 8.5622, mapZoom = 8;
+const tileCache = new Map();
+let dragging = false, dragMoved = false, dragStartX = 0, dragStartY = 0;
+
+function latLonToTile(lat, lon, z) {
+  const n = Math.pow(2, z);
+  const rad = Math.max(-85, Math.min(85, lat)) * Math.PI / 180;
+  return {
+    x: ((lon + 180) / 360) * n,
+    y: (1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2 * n,
+  };
+}
+function tileToLatLon(tx, ty, z) {
+  const n = Math.pow(2, z);
+  const lon = tx / n * 360 - 180;
+  const n2 = Math.PI - 2 * Math.PI * ty / n;
+  const lat = 180 / Math.PI * Math.atan(0.5 * (Math.exp(n2) - Math.exp(-n2)));
+  return { lat, lon };
+}
+function setCoords(lat, lon) {
+  pinLat = Number(lat); pinLon = Number(lon);
+  mapLat = pinLat; mapLon = pinLon;
+  document.getElementById('center_lat').value = pinLat.toFixed(4);
+  document.getElementById('center_lon').value = pinLon.toFixed(4);
+  document.getElementById('map_coord_box').textContent = pinLat.toFixed(4) + ', ' + pinLon.toFixed(4);
+  drawMap();
+}
+function setMapCenter(lat, lon) {
+  pinLat = lat; pinLon = lon; mapLat = lat; mapLon = lon;
+  document.getElementById('map_coord_box').textContent = pinLat.toFixed(4) + ', ' + pinLon.toFixed(4);
+  drawMap();
+}
+function onCoordInputsChanged() {
+  const la = parseFloat(document.getElementById('center_lat').value);
+  const lo = parseFloat(document.getElementById('center_lon').value);
+  if (Number.isFinite(la) && Number.isFinite(lo) && la >= -85 && la <= 85 && lo >= -180 && lo <= 180) {
+    setMapCenter(la, lo);
+  }
+}
+function zoomMap(delta) {
+  mapZoom = Math.max(2, Math.min(15, mapZoom + delta));
+  drawMap();
+}
+function resizeMapCanvas() {
+  const c = document.getElementById('osmCanvas');
+  if (!c) return;
+  const w = c.clientWidth || 640;
+  if (c.width !== w) { c.width = w; c.height = 370; }
+}
+function drawMap() {
+  const c = document.getElementById('osmCanvas');
+  if (!c) return;
+  const ctx = c.getContext('2d');
+  const w = c.width, h = c.height;
+  ctx.fillStyle = '#09131f';
+  ctx.fillRect(0, 0, w, h);
+  const ctr = latLonToTile(mapLat, mapLon, mapZoom);
+  const n = Math.pow(2, mapZoom);
+  const tilesX = Math.ceil(w / 256) + 2;
+  const tilesY = Math.ceil(h / 256) + 2;
+  const bx = Math.floor(ctr.x), by = Math.floor(ctr.y);
+  for (let dy = -Math.ceil(tilesY/2); dy <= Math.ceil(tilesY/2); dy++) {
+    const ty = by + dy;
+    if (ty < 0 || ty >= n) continue;
+    for (let dx = -Math.ceil(tilesX/2); dx <= Math.ceil(tilesX/2); dx++) {
+      const tx = ((bx + dx) % n + n) % n;
+      const px = w / 2 + (bx + dx - ctr.x) * 256;
+      const py = h / 2 + (ty - ctr.y) * 256;
+      const key = mapZoom + '/' + tx + '/' + ty;
+      let img = tileCache.get(key);
+      if (!img) {
+        img = new Image();
+        img.onload = () => drawMap();
+        img.src = '/tiles/' + key + '.png';
+        tileCache.set(key, img);
+      }
+      if (img.complete && img.naturalWidth > 0) {
+        ctx.drawImage(img, px, py, 256, 256);
+      } else {
+        ctx.strokeStyle = '#18283e';
+        ctx.strokeRect(px, py, 256, 256);
+      }
+    }
+  }
+  // Draw radar center pin
+  const pt = latLonToTile(pinLat, pinLon, mapZoom);
+  const pinX = w / 2 + (pt.x - ctr.x) * 256;
+  const pinY = h / 2 + (pt.y - ctr.y) * 256;
+  ctx.save();
+  ctx.beginPath(); ctx.arc(pinX, pinY, 16, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(78,161,255,0.22)'; ctx.fill();
+  ctx.strokeStyle = '#4ea1ff'; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.beginPath(); ctx.arc(pinX, pinY - 12, 7, 0, Math.PI * 2);
+  ctx.fillStyle = '#3b82f6'; ctx.fill();
+  ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2; ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(pinX - 5, pinY - 8); ctx.lineTo(pinX, pinY); ctx.lineTo(pinX + 5, pinY - 8);
+  ctx.fillStyle = '#3b82f6'; ctx.fill();
+  ctx.restore();
+}
+
+const mapEl = document.getElementById('osmCanvas');
+mapEl.addEventListener('mousedown', e => { dragging = true; dragMoved = false; dragStartX = e.clientX; dragStartY = e.clientY; });
+window.addEventListener('mousemove', e => {
+  if (!dragging) return;
+  const dx = e.clientX - dragStartX, dy = e.clientY - dragStartY;
+  if (Math.abs(dx) > 3 || Math.abs(dy) > 3) dragMoved = true;
+  dragStartX = e.clientX; dragStartY = e.clientY;
+  const ctr = latLonToTile(mapLat, mapLon, mapZoom);
+  const next = tileToLatLon(ctr.x - dx / 256, ctr.y - dy / 256, mapZoom);
+  mapLat = Math.max(-84, Math.min(84, next.lat));
+  mapLon = ((next.lon + 540) % 360) - 180;
+  drawMap();
+});
+window.addEventListener('mouseup', () => { dragging = false; });
+mapEl.addEventListener('click', e => {
+  if (dragMoved) return;
+  const rect = mapEl.getBoundingClientRect();
+  const cx = (e.clientX - rect.left) * (mapEl.width / rect.width);
+  const cy = (e.clientY - rect.top) * (mapEl.height / rect.height);
+  const ctr = latLonToTile(mapLat, mapLon, mapZoom);
+  const picked = tileToLatLon(ctr.x + (cx - mapEl.width / 2) / 256, ctr.y + (cy - mapEl.height / 2) / 256, mapZoom);
+  setCoords(picked.lat, picked.lon);
+});
+mapEl.addEventListener('wheel', e => {
+  e.preventDefault();
+  zoomMap(e.deltaY < 0 ? 1 : -1);
+}, { passive: false });
+
 async function saveAll() {
-  for (const k of ['language','units','mode','center_label','weather_icao','local_feed_type','local_json_url','local_beast_host']) {
-    cfg[k] = document.getElementById(k).value.trim();
+  for (const k of ['language','units','center_label','weather_icao','local_feed_type','local_json_url','local_beast_host','map_style','map_tile_dir','web_ui_host']) {
+    const el = document.getElementById(k);
+    if (el) cfg[k] = el.value.trim();
   }
   cfg.font_size_offset = parseInt(document.getElementById('font_size_offset').value, 10);
   if (!Number.isFinite(cfg.font_size_offset)) cfg.font_size_offset = 3;
+  cfg.map_opacity = parseInt(document.getElementById('map_opacity').value, 10);
+  if (!Number.isFinite(cfg.map_opacity)) cfg.map_opacity = 45;
   cfg.center_lat = parseFloat(document.getElementById('center_lat').value);
   cfg.center_lon = parseFloat(document.getElementById('center_lon').value);
   cfg.poll_interval_sec = parseInt(document.getElementById('poll_interval_sec').value, 10) || 6;
   cfg.local_beast_port = parseInt(document.getElementById('local_beast_port').value, 10) || 30005;
-  for (const k of ['show_airports','show_weather','show_coastlines','show_sweep','aiov2_sdr_control']) {
-    cfg[k] = document.getElementById(k).checked;
+  cfg.web_ui_port = parseInt(document.getElementById('web_ui_port').value, 10) || 8088;
+  cfg.startup_range_nm = parseInt(document.getElementById('startup_range_nm').value, 10) || 50;
+  cfg.range_nm = cfg.startup_range_nm;
+  for (const k of ['show_airports','show_weather','show_coastlines','show_sweep','show_map_underlay','online_auto_fallback','local_auto_launch_decoder','aiov2_sdr_control','aiov2_gps_control']) {
+    const el = document.getElementById(k);
+    if (el) cfg[k] = el.checked;
   }
+  const badge = document.getElementById('save_badge');
+  badge.textContent = 'Saving...';
   const res = await fetch('/api/config', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(cfg) });
   if (res.ok) {
-    document.getElementById('msg').textContent = 'Saved & applied to radar.';
-    setTimeout(() => document.getElementById('msg').textContent = '', 3000);
+    cfg = await res.json();
+    badge.textContent = 'Saved & Applied';
+    setTimeout(() => { badge.textContent = 'Loaded'; }, 2600);
+  } else {
+    badge.textContent = 'Save Error';
   }
 }
 loadCfg();
@@ -678,15 +1713,19 @@ class _ReusableIPv6Server(ThreadingHTTPServer):
 
 
 class LocalWebConfigServer:
-    """Zero-dependency HTTP settings server with IPv4 + IPv6 dual-stack binding (default :8088)."""
+    """Zero-dependency HTTP settings & tile proxy server with IPv4 + IPv6 dual-stack binding (default :8088)."""
 
     def __init__(
         self,
         get_cfg: Callable[[], Dict[str, Any]],
         on_update: Callable[[Dict[str, Any]], None],
+        tile_provider: Optional[TileProvider] = None,
+        gps_query_fn: Optional[Callable[[], Tuple[Optional[Tuple[float, float]], str]]] = None,
     ) -> None:
         self._get_cfg = get_cfg
         self._on_update = on_update
+        self._tile_provider = tile_provider or TileProvider()
+        self._gps_query_fn = gps_query_fn
         self._servers: List[ThreadingHTTPServer] = []
         self._threads: List[threading.Thread] = []
         self.status: str = "Stopped"
@@ -696,28 +1735,93 @@ class LocalWebConfigServer:
         self.stop()
         get_cfg_fn = self._get_cfg
         on_update_fn = self._on_update
+        tile_prov = self._tile_provider
+        gps_fn = self._gps_query_fn
         clean_host = (host or "127.0.0.1").strip()
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
-            def _send(self, code: int, body: bytes, content_type: str) -> None:
+            def _send(self, code: int, body: bytes, content_type: str, cache: str = "no-store") -> None:
                 self.send_response(code)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
+                self.send_header("Cache-Control", cache)
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(body)
 
             def do_GET(self) -> None:
-                path = self.path.split("?", 1)[0]
+                parsed = urllib.parse.urlparse(self.path)
+                path = parsed.path
+                qs = urllib.parse.parse_qs(parsed.query)
+
                 if path == "/api/config":
                     payload = json.dumps(get_cfg_fn()).encode("utf-8")
                     self._send(200, payload, "application/json; charset=utf-8")
-                else:
-                    self._send(200, WEB_UI_HTML.encode("utf-8"), "text/html; charset=utf-8")
+                    return
+
+                if path == "/api/airports/search":
+                    q = (qs.get("q") or [""])[0]
+                    items = search_airports_catalog(q, limit=30)
+                    self._send(200, json.dumps(items).encode("utf-8"), "application/json; charset=utf-8")
+                    return
+
+                if path == "/api/place/search":
+                    q = (qs.get("q") or [""])[0].strip()
+                    results: List[Dict[str, Any]] = []
+                    if q:
+                        try:
+                            url = (
+                                "https://nominatim.openstreetmap.org/search?format=json&limit=8&q="
+                                + urllib.parse.quote(q)
+                            )
+                            raw = fetch_json_url(url, timeout=5.0)
+                            if isinstance(raw, list):
+                                for it in raw:
+                                    try:
+                                        la = float(it.get("lat"))
+                                        lo = float(it.get("lon"))
+                                        dn = str(it.get("display_name") or q)
+                                        results.append(
+                                            {
+                                                "lat": la,
+                                                "lon": lo,
+                                                "display_name": dn,
+                                                "short_name": dn.split(",")[0].strip(),
+                                            }
+                                        )
+                                    except Exception:
+                                        pass
+                        except Exception:
+                            pass
+                    self._send(200, json.dumps(results).encode("utf-8"), "application/json; charset=utf-8")
+                    return
+
+                if path == "/api/gps":
+                    if gps_fn is None:
+                        out = {"ok": False, "message": "GPS handler unavailable"}
+                    else:
+                        pos, msg = gps_fn()
+                        if pos:
+                            out = {"ok": True, "lat": pos[0], "lon": pos[1], "message": msg}
+                        else:
+                            out = {"ok": False, "message": msg}
+                    self._send(200, json.dumps(out).encode("utf-8"), "application/json; charset=utf-8")
+                    return
+
+                m_tile = re.fullmatch(r"/tiles/(\d+)/(\d+)/(\d+)\.png", path)
+                if m_tile:
+                    z, x, y = int(m_tile.group(1)), int(m_tile.group(2)), int(m_tile.group(3))
+                    data = tile_prov.get_tile(z, x, y)
+                    if data:
+                        self._send(200, data, "image/png", cache="public, max-age=86400")
+                    else:
+                        self._send(404, b"", "text/plain")
+                    return
+
+                self._send(200, WEB_UI_HTML.encode("utf-8"), "text/html; charset=utf-8")
 
             def do_POST(self) -> None:
                 path = self.path.split("?", 1)[0]
@@ -726,6 +1830,14 @@ class LocalWebConfigServer:
                     next_cfg["airports"] = default_airports()
                     on_update_fn(next_cfg)
                     self._send(200, json.dumps(next_cfg).encode("utf-8"), "application/json")
+                    return
+                if path == "/api/airports/download-db":
+                    ok, msg, count = download_ourairports_db()
+                    self._send(
+                        200 if ok else 500,
+                        json.dumps({"ok": ok, "message": msg, "count": count}).encode("utf-8"),
+                        "application/json",
+                    )
                     return
                 if path == "/api/config":
                     try:
@@ -736,8 +1848,9 @@ class LocalWebConfigServer:
                             raise ValueError("Invalid JSON object")
                         next_cfg = dict(get_cfg_fn())
                         for key in (
-                            "language", "units", "mode", "center_label", "weather_icao",
-                            "local_feed_type", "local_json_url", "local_beast_host",
+                            "language", "units", "mode", "online_source", "location_source",
+                            "center_label", "weather_icao", "local_feed_type", "local_json_url",
+                            "local_beast_host", "map_style", "map_tile_dir", "web_ui_host",
                         ):
                             if key in incoming and isinstance(incoming[key], str):
                                 next_cfg[key] = incoming[key].strip()
@@ -747,6 +1860,12 @@ class LocalWebConfigServer:
                             next_cfg["units"] = "aviation"
                         if next_cfg.get("mode") not in DATA_MODES:
                             next_cfg["mode"] = "online"
+                        if next_cfg.get("online_source") not in ONLINE_SOURCES:
+                            next_cfg["online_source"] = "airplanes.live"
+                        if next_cfg.get("map_style") not in MAP_STYLES:
+                            next_cfg["map_style"] = "dark-atc"
+                        if next_cfg.get("location_source") not in LOCATION_SOURCES:
+                            next_cfg["location_source"] = "manual"
                         next_cfg["weather_icao"] = re.sub(
                             r"[^A-Z0-9]", "", str(next_cfg.get("weather_icao", "")).upper()
                         )[:4]
@@ -754,6 +1873,17 @@ class LocalWebConfigServer:
                             next_cfg["font_size_offset"] = max(
                                 0, min(4, int(incoming["font_size_offset"]))
                             )
+                        if "map_opacity" in incoming:
+                            next_cfg["map_opacity"] = max(0, min(100, int(incoming["map_opacity"])))
+                        if "startup_range_nm" in incoming:
+                            sr = int(incoming["startup_range_nm"])
+                            if sr in RANGE_STEPS:
+                                next_cfg["startup_range_nm"] = sr
+                                next_cfg["range_nm"] = sr
+                        if "range_nm" in incoming:
+                            rn = int(incoming["range_nm"])
+                            if rn in RANGE_STEPS:
+                                next_cfg["range_nm"] = rn
                         for fkey, lo, hi in (("center_lat", -90.0, 90.0), ("center_lon", -180.0, 180.0)):
                             if fkey in incoming:
                                 val = float(incoming[fkey])
@@ -763,14 +1893,18 @@ class LocalWebConfigServer:
                             next_cfg["poll_interval_sec"] = max(5, min(30, int(incoming["poll_interval_sec"])))
                         if "local_beast_port" in incoming:
                             next_cfg["local_beast_port"] = max(1, min(65535, int(incoming["local_beast_port"])))
+                        if "web_ui_port" in incoming:
+                            next_cfg["web_ui_port"] = max(1024, min(65535, int(incoming["web_ui_port"])))
                         for bkey in (
-                            "show_airports", "show_weather", "show_coastlines",
-                            "show_sweep", "aiov2_sdr_control",
+                            "show_airports", "show_weather", "show_coastlines", "show_sweep",
+                            "show_map_underlay", "online_auto_fallback",
+                            "local_auto_launch_decoder", "aiov2_sdr_control", "aiov2_gps_control",
                         ):
                             if bkey in incoming:
                                 next_cfg[bkey] = bool(incoming[bkey])
                         if "airports" in incoming:
                             next_cfg["airports"] = sanitize_airports(incoming["airports"])
+                        tile_prov.set_tile_dir(str(next_cfg.get("map_tile_dir") or DEFAULT_TILE_DIR))
                         on_update_fn(next_cfg)
                         self._send(200, json.dumps(next_cfg).encode("utf-8"), "application/json")
                     except Exception as exc:
@@ -782,7 +1916,6 @@ class LocalWebConfigServer:
         errors: List[str] = []
 
         if clean_host in ("0.0.0.0", "::", ""):
-            # Try single dual-stack IPv6 socket first (handles IPv4 LAN + 127.0.0.1 + ::1)
             try:
                 srv6 = _ReusableIPv6Server(("::", port), Handler, dual_stack=True)
                 self._servers.append(srv6)
@@ -797,7 +1930,6 @@ class LocalWebConfigServer:
                     errors.append(str(exc4))
             self.primary_url = f"http://localhost:{port}"
         elif clean_host in ("127.0.0.1", "localhost", "::1"):
-            # Bind BOTH IPv4 127.0.0.1 and IPv6 ::1 so http://localhost:<port> always connects
             try:
                 srv4 = _ReusableIPv4Server(("127.0.0.1", port), Handler)
                 self._servers.append(srv4)
@@ -843,10 +1975,11 @@ class LocalWebConfigServer:
 
 
 class AioV2Controller:
-    """Optional hook for Hacker Gadgets AIO v2 SDR rail (aiov2_ctl SDR on/off)."""
+    """Zero-Autostart hook for Hacker Gadgets AIO v2 SDR & GPS rails (aiov2_ctl + 2.0s enumeration wait)."""
 
     def __init__(self) -> None:
         self.rail_turned_on_by_app = False
+        self.gps_turned_on_by_app = False
 
     def set_sdr(self, enable: bool, allow_hook: bool) -> Tuple[bool, str]:
         if enable and not allow_hook:
@@ -859,10 +1992,109 @@ class AioV2Controller:
         cmd = [binary, "SDR", "on" if enable else "off"]
         try:
             subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+            if enable:
+                time.sleep(2.0)  # Matches aio-launch USB enumeration wait on CM5 AIO v2
             self.rail_turned_on_by_app = enable
             return enable, f"AIO v2 SDR Rail {'ON' if enable else 'OFF'}"
         except Exception as exc:
             return self.rail_turned_on_by_app, f"aiov2_ctl error: {exc}"
+
+    def set_gps(self, enable: bool, allow_hook: bool) -> Tuple[bool, str]:
+        if enable and not allow_hook:
+            return False, ""
+        binary = shutil.which("aiov2_ctl")
+        if not binary:
+            return False, ""
+        cmd = [binary, "GPS", "on" if enable else "off"]
+        try:
+            subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+            if enable:
+                time.sleep(2.0)
+            self.gps_turned_on_by_app = enable
+            return enable, f"AIO v2 GPS Rail {'ON' if enable else 'OFF'}"
+        except Exception as exc:
+            return self.gps_turned_on_by_app, f"aiov2_ctl GPS error: {exc}"
+
+
+class LocalDecoderManager:
+    """Zero-Autostart on-demand child launcher for readsb / dump1090 (non-root via 20-rtlsdr.rules)."""
+
+    def __init__(self) -> None:
+        self._proc: Optional[subprocess.Popen] = None
+        self._json_dir = Path("/tmp/uconsole-adsb-radar-json")
+        self.json_file_path = str(self._json_dir / "aircraft.json")
+
+    def _port_open(self, host: str, port: int) -> bool:
+        try:
+            with socket.create_connection((host, port), timeout=0.6):
+                return True
+        except OSError:
+            return False
+
+    def ensure_running(
+        self, beast_host: str, beast_port: int, json_url: str, feed_type: str
+    ) -> Tuple[bool, str]:
+        if self._proc and self._proc.poll() is None:
+            return True, ""
+        if beast_host in ("127.0.0.1", "localhost", "::1") and self._port_open("127.0.0.1", beast_port):
+            return True, ""
+        if feed_type == "json" and json_url.startswith("http://127.0.0.1"):
+            try:
+                p = urllib.parse.urlparse(json_url)
+                if self._port_open("127.0.0.1", p.port or 80):
+                    return True, ""
+            except Exception:
+                pass
+
+        for name in ("readsb", "dump1090-fa", "dump1090-mutability", "dump1090"):
+            binary = shutil.which(name)
+            if not binary:
+                continue
+            try:
+                self._json_dir.mkdir(parents=True, exist_ok=True)
+                if name == "readsb":
+                    cmd = [
+                        binary,
+                        "--device-type", "rtlsdr",
+                        "--gain", "auto",
+                        "--net",
+                        "--net-bo-port", str(beast_port),
+                        "--write-json", str(self._json_dir),
+                        "--quiet",
+                    ]
+                else:
+                    cmd = [
+                        binary,
+                        "--net",
+                        "--net-bo-port", str(beast_port),
+                        "--write-json", str(self._json_dir),
+                        "--quiet",
+                    ]
+                self._proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                time.sleep(0.8)
+                return True, f"Started on-demand {name} (Beast :{beast_port})"
+            except Exception as exc:
+                return False, f"Failed to launch {name}: {exc}"
+        return False, ""
+
+    def stop(self) -> None:
+        if self._proc is not None:
+            try:
+                if self._proc.poll() is None:
+                    self._proc.terminate()
+                    try:
+                        self._proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        self._proc.kill()
+            except Exception:
+                pass
+            self._proc = None
+
 
 
 # --- Pure-Python Mode-S Beast TCP Decoder (DF17/DF18 ADS-B) ---
@@ -1334,12 +2566,128 @@ def query_gpsd_once(
                 pass
 
 
+def _parse_nmea_coord(val: str, hemi: str) -> Optional[float]:
+    if not val or "." not in val:
+        return None
+    try:
+        dot = val.index(".")
+        deg_len = dot - 2
+        if deg_len < 1:
+            return None
+        deg = float(val[:deg_len])
+        mins = float(val[deg_len:])
+        out = deg + mins / 60.0
+        if hemi in ("S", "W"):
+            out = -out
+        return out
+    except Exception:
+        return None
+
+
+def _query_nmea_serial_once(timeout: float = 3.5) -> Tuple[Optional[Tuple[float, float]], str]:
+    """Direct NMEA fallback on uConsole AIO v2 UART (/dev/serial0, /dev/ttyAMA0) for dialout users."""
+    candidates = ["/dev/serial0", "/dev/ttyAMA0", "/dev/ttyS0"]
+    last_err = "No NMEA UART device found"
+    for dev in candidates:
+        if not os.path.exists(dev):
+            continue
+        try:
+            stty = shutil.which("stty")
+            if stty:
+                subprocess.run(
+                    [stty, "-F", dev, "9600", "raw", "-echo"],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.5,
+                )
+            fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                deadline = time.time() + timeout
+                buf = ""
+                saw_nmea = False
+                while time.time() < deadline:
+                    try:
+                        chunk = os.read(fd, 512).decode("ascii", errors="ignore")
+                    except BlockingIOError:
+                        time.sleep(0.1)
+                        continue
+                    if not chunk:
+                        time.sleep(0.1)
+                        continue
+                    buf += chunk
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        line = line.strip()
+                        if not line.startswith("$"):
+                            continue
+                        saw_nmea = True
+                        parts = line.split("*")
+                        fields = parts[0].split(",")
+                        talker = fields[0][3:] if len(fields[0]) >= 6 else ""
+                        if talker == "GGA" and len(fields) >= 7 and fields[6] not in ("", "0"):
+                            lat = _parse_nmea_coord(fields[2], fields[3])
+                            lon = _parse_nmea_coord(fields[4], fields[5])
+                            if lat is not None and lon is not None:
+                                return (lat, lon), f"NMEA Fix via {dev} ({lat:.4f}, {lon:.4f})"
+                        elif talker == "RMC" and len(fields) >= 7 and fields[2] == "A":
+                            lat = _parse_nmea_coord(fields[3], fields[4])
+                            lon = _parse_nmea_coord(fields[5], fields[6])
+                            if lat is not None and lon is not None:
+                                return (lat, lon), f"NMEA Fix via {dev} ({lat:.4f}, {lon:.4f})"
+                if saw_nmea:
+                    return None, f"GPS receiver active on {dev}, waiting for satellite fix (clear sky needed)"
+                last_err = f"{dev} open, no NMEA data received"
+            finally:
+                os.close(fd)
+        except Exception as exc:
+            last_err = f"{dev}: {exc}"
+    return None, last_err
+
+
+def query_uconsole_gps(
+    aio: Optional["AioV2Controller"] = None, allow_rail_hook: bool = True
+) -> Tuple[Optional[Tuple[float, float]], str]:
+    """Queries uConsole AIO v2 GPS: optional aiov2_ctl GPS on (+2s), Polkit gpsd start, gpsd JSON, NMEA fallback."""
+    if aio is not None and allow_rail_hook and not aio.gps_turned_on_by_app:
+        aio.set_gps(True, True)
+    pos, msg = query_gpsd_once(timeout=2.5)
+    if pos:
+        return pos, msg
+    if allow_rail_hook:
+        systemctl = shutil.which("systemctl")
+        if systemctl:
+            try:
+                subprocess.run(
+                    [systemctl, "--no-ask-password", "start", "gpsd.socket", "gpsd.service"],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.5,
+                )
+                time.sleep(0.8)
+            except Exception:
+                pass
+            pos2, msg2 = query_gpsd_once(timeout=3.0)
+            if pos2:
+                return pos2, msg2
+            msg = msg2
+    nmea_pos, nmea_msg = _query_nmea_serial_once(timeout=3.0)
+    if nmea_pos:
+        return nmea_pos, nmea_msg
+    if "waiting for satellite fix" in nmea_msg.lower():
+        return None, nmea_msg
+    return None, f"{msg} | NMEA: {nmea_msg}"
+
+
 class DataFetcherSignals(QObject):
     data_ready = pyqtSignal(list, str)
     error_occurred = pyqtSignal(str)
     gps_ready = pyqtSignal(object, str)
     weather_ready = pyqtSignal(object)
     web_config_updated = pyqtSignal(dict)
+    tile_ready = pyqtSignal()
+
 
 
 class RadarScopeWidget(QWidget):
@@ -1354,11 +2702,19 @@ class RadarScopeWidget(QWidget):
     CY = 360.0
     RADIUS = 302.0
 
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        tile_provider: Optional["TileProvider"] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
         super().__init__(parent)
         self.setFixedSize(self.SCOPE_W, self.SCOPE_H)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.CrossCursor)
+
+        self.tile_provider = tile_provider
+        self._tile_pixmaps: Dict[Tuple[str, int, int, int], Optional[QPixmap]] = {}
+        self._tile_pending: set = set()
 
         self.aircraft: List[Aircraft] = []
         self.airports: List[Dict[str, Any]] = default_airports()
@@ -1375,6 +2731,9 @@ class RadarScopeWidget(QWidget):
         self.show_airports: bool = True
         self.show_coastlines: bool = True
         self.show_sweep: bool = True
+        self.show_map_underlay: bool = False
+        self.map_opacity: int = 45
+        self.map_style: str = "dark-atc"
         self.sweep_angle: float = 0.0
         self.last_update_ts: float = time.time()
         self.cursor_info: Optional[Tuple[float, float]] = None
@@ -1382,6 +2741,109 @@ class RadarScopeWidget(QWidget):
         self._sweep_timer = QTimer(self)
         self._sweep_timer.timeout.connect(self._advance_sweep)
         self._sweep_timer.start(40)
+
+    def clear_tile_cache(self) -> None:
+        self._tile_pixmaps.clear()
+        self._tile_pending.clear()
+
+    def _on_tile_ready(self) -> None:
+        self.update()
+
+    def _style_tile_pixmap(self, raw_bytes: bytes, style: str) -> Optional[QPixmap]:
+        img = QImage()
+        if not img.loadFromData(raw_bytes):
+            return None
+        if style == "dark-atc":
+            img = img.convertToFormat(QImage.Format.Format_ARGB32)
+            # Fast dark-ATC tone pass using Qt's native invert + grayscale/contrast overlay
+            img.invertPixels(QImage.InvertMode.InvertRgb)
+            dark_img = QImage(img.size(), QImage.Format.Format_ARGB32)
+            dark_img.fill(QColor(4, 14, 10, 255))
+            p = QPainter(dark_img)
+            p.setOpacity(0.72)
+            p.drawImage(0, 0, img)
+            tint = QColor(self.theme["bg_scope"])
+            tint.setAlpha(115)
+            p.setOpacity(1.0)
+            p.fillRect(dark_img.rect(), tint)
+            p.end()
+            return QPixmap.fromImage(dark_img)
+        return QPixmap.fromImage(img)
+
+    def _request_tile_async(self, z: int, x: int, y: int, style: str, signal_cb: Optional[Callable[[], None]]) -> None:
+        key = (style, z, x, y)
+        if key in self._tile_pending or self.tile_provider is None:
+            return
+        self._tile_pending.add(key)
+
+        def _worker() -> None:
+            raw = self.tile_provider.get_tile(z, x, y) if self.tile_provider else None
+            # Store raw bytes or None; convert to QPixmap lazily on GUI thread
+            self._tile_raw_cache[key] = raw
+            self._tile_pending.discard(key)
+            if signal_cb:
+                signal_cb()
+
+        if not hasattr(self, "_tile_raw_cache"):
+            self._tile_raw_cache: Dict[Tuple[str, int, int, int], Optional[bytes]] = {}
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _draw_map_underlay(self, painter: QPainter, cx: float, cy: float, radius: float) -> None:
+        if not self.show_map_underlay or self.map_opacity <= 0 or self.tile_provider is None:
+            return
+        if not hasattr(self, "_tile_raw_cache"):
+            self._tile_raw_cache = {}
+        zoom_map = {10: 10, 25: 9, 50: 8, 100: 7, 200: 6}
+        z = zoom_map.get(self.range_nm, 8)
+        n = float(1 << z)
+        lat_rad = math.radians(max(-85.0, min(85.0, self.center_lat)))
+        c_tx = ((self.center_lon + 180.0) / 360.0) * n
+        c_ty = (1.0 - math.asinh(math.tan(lat_rad)) / math.pi) / 2.0 * n
+
+        # NM per tile at center latitude
+        earth_circ_nm = 21600.0
+        nm_per_tile = max(0.01, (earth_circ_nm * math.cos(lat_rad)) / n)
+        px_per_nm = radius / float(self.range_nm)
+        tile_px = nm_per_tile * px_per_nm
+        if tile_px < 12.0:
+            return
+        tiles_span = int(math.ceil(radius / tile_px)) + 1
+        tiles_span = min(4, tiles_span)
+
+        base_x = int(math.floor(c_tx))
+        base_y = int(math.floor(c_ty))
+        style_key = f"{self.map_style}:{self.theme['bg_scope']}"
+
+        painter.save()
+        painter.setOpacity(max(0.0, min(1.0, self.map_opacity / 100.0)))
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        for dy in range(-tiles_span, tiles_span + 1):
+            ty = base_y + dy
+            if ty < 0 or ty >= int(n):
+                continue
+            for dx in range(-tiles_span, tiles_span + 1):
+                tx = (base_x + dx) % int(n)
+                draw_x = cx + (base_x + dx - c_tx) * tile_px
+                draw_y = cy + (ty - c_ty) * tile_px
+                if draw_x + tile_px < cx - radius or draw_x > cx + radius:
+                    continue
+                if draw_y + tile_px < cy - radius or draw_y > cy + radius:
+                    continue
+                key = (style_key, z, tx, ty)
+                pix = self._tile_pixmaps.get(key)
+                if pix is None and key in self._tile_raw_cache:
+                    raw = self._tile_raw_cache.pop(key)
+                    pix = self._style_tile_pixmap(raw, self.map_style) if raw else QPixmap()
+                    if len(self._tile_pixmaps) > 120:
+                        self._tile_pixmaps.clear()
+                    self._tile_pixmaps[key] = pix
+                if pix is None:
+                    self._request_tile_async(z, tx, ty, style_key, getattr(self, "on_tile_loaded_cb", None))
+                elif not pix.isNull():
+                    painter.drawPixmap(QRectF(draw_x, draw_y, tile_px + 0.6, tile_px + 0.6), pix, QRectF(pix.rect()))
+
+        painter.restore()
 
     def _advance_sweep(self) -> None:
         if self.show_sweep:
@@ -1466,6 +2928,8 @@ class RadarScopeWidget(QWidget):
         grad.setColorAt(1.0, QColor(t["bg_scope"]))
         painter.fillPath(clip, QBrush(grad))
         painter.setClipPath(clip)
+
+        self._draw_map_underlay(painter, cx, cy, radius)
 
         if self.show_coastlines:
             painter.setPen(QPen(QColor(t["coastline"]), 1.1))
@@ -1703,6 +3167,13 @@ class RadarScopeWidget(QWidget):
         painter.setPen(QColor(t["text_muted"]))
         age = max(0, int(time.time() - self.last_update_ts))
         painter.drawText(QRectF(520, 14 + hud_pt + 8, 170, 20), Qt.AlignmentFlag.AlignRight, f"UPD {age}s")
+        if self.show_map_underlay:
+            painter.setPen(QColor(t["accent"]))
+            painter.drawText(
+                QRectF(520, 14 + hud_pt + 8 + line_h, 170, 20),
+                Qt.AlignmentFlag.AlignRight,
+                f"MAP {self.map_opacity}%",
+            )
 
         if self.cursor_info:
             d_nm, brg = self.cursor_info
@@ -1721,8 +3192,162 @@ class RadarScopeWidget(QWidget):
         painter.drawText(QRectF(420, 692, 270, 22), Qt.AlignmentFlag.AlignRight, coord_s)
 
 
+class AircraftDetailsDialog(QDialog):
+    """Popup window showing live Planespotters.net photo & hexdb metadata, with top-left X close button."""
+
+    details_loaded = pyqtSignal(dict)
+
+    def __init__(
+        self,
+        ac: Aircraft,
+        theme: Dict[str, str],
+        units: str = "aviation",
+        language: str = "en",
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.ac = ac
+        self.theme = theme
+        self.units = units
+        self.language = language
+        s = UI_STRINGS.get(language, UI_STRINGS["en"])
+        self.setWindowTitle(f"{ac.callsign or ac.icao} — Planespotters.net")
+        self.resize(620, 520)
+        self.setMaximumSize(920, 660)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 10, 12, 12)
+        root.setSpacing(10)
+
+        # Header with explicit 'X' close button in the TOP-LEFT corner
+        hdr = QHBoxLayout()
+        hdr.setSpacing(10)
+        self.btn_close_x = QPushButton("X")
+        self.btn_close_x.setFixedSize(32, 32)
+        self.btn_close_x.setToolTip("Close (Esc)")
+        self.btn_close_x.setStyleSheet(
+            f"background-color:{theme['bg_panel_alt']};color:{theme['alert']};"
+            f"border:1px solid {theme['alert']};font-weight:700;font-size:12pt;"
+        )
+        self.btn_close_x.clicked.connect(self.close)
+
+        title_lbl = QLabel(
+            f"<b style='font-size:13pt;color:{theme['accent']}'>{ac.callsign or ac.icao}</b>  "
+            f"<span style='color:{theme['text_secondary']}'>HEX {ac.icao}</span>"
+        )
+        self.btn_open_ps = QPushButton(s["det_open_ps"])
+        self.btn_open_ps.clicked.connect(
+            lambda: open_url_in_browser(f"https://www.planespotters.net/hex/{ac.icao.lower()}")
+        )
+
+        hdr.addWidget(self.btn_close_x)
+        hdr.addWidget(title_lbl, stretch=1)
+        hdr.addWidget(self.btn_open_ps)
+        root.addLayout(hdr)
+
+        # Photo area (RAM-only QPixmap)
+        self.lbl_photo = QLabel(s["det_loading"])
+        self.lbl_photo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_photo.setMinimumHeight(230)
+        self.lbl_photo.setStyleSheet(
+            f"background-color:{theme['bg_canvas']};border:1px solid {theme['border']};"
+            f"color:{theme['text_muted']};padding:8px;"
+        )
+        root.addWidget(self.lbl_photo)
+
+        self.lbl_credit = QLabel("")
+        self.lbl_credit.setStyleSheet(f"color:{theme['text_muted']};font-size:9pt;")
+        root.addWidget(self.lbl_credit)
+
+        # Metadata & live telemetry grid
+        info_frame = QFrame()
+        info_frame.setStyleSheet(
+            f"background-color:{theme['bg_panel_alt']};border:1px solid {theme['border']};padding:8px;"
+        )
+        grid = QGridLayout(info_frame)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(6)
+        self._info_labels: Dict[str, QLabel] = {}
+        fields = [
+            ("reg", "Registration", ac.registration or "—"),
+            ("type", "Aircraft Type", ac.aircraft_type or "—"),
+            ("operator", "Operator / Airline", "—"),
+            ("route", "Route", "—"),
+            ("mfr", "Manufacturer", "—"),
+            ("sqk", "Squawk / Source", f"{ac.squawk or '----'} · {ac.source}"),
+        ]
+        for idx, (key, cap, val) in enumerate(fields):
+            r, c = divmod(idx, 2)
+            c_lbl = QLabel(cap.upper())
+            c_lbl.setStyleSheet(f"color:{theme['text_muted']};font-size:8pt;border:none;")
+            v_lbl = QLabel(val)
+            v_lbl.setStyleSheet(f"color:{theme['text_primary']};font-weight:700;font-size:10.5pt;border:none;")
+            v_lbl.setWordWrap(True)
+            box = QVBoxLayout()
+            box.setSpacing(1)
+            box.addWidget(c_lbl)
+            box.addWidget(v_lbl)
+            grid.addLayout(box, r, c)
+            self._info_labels[key] = v_lbl
+        root.addWidget(info_frame)
+
+        # Live telemetry footer
+        metric = units == "metric"
+        alt_s = f"{int(round(ac.alt_ft * FT_TO_M))} m" if metric else (f"FL{int(round(ac.alt_ft / 100)):03d}" if ac.alt_ft >= 10000 else f"{ac.alt_ft} ft")
+        spd_s = f"{int(round(ac.speed_kt * KT_TO_KMH))} km/h" if metric else f"{int(round(ac.speed_kt))} kt"
+        dst_s = f"{ac.distance_nm * NM_TO_KM:.1f} km" if metric else f"{ac.distance_nm:.1f} NM"
+        telem = QLabel(
+            f"ALT: <b>{alt_s}</b>  ·  SPD: <b>{spd_s}</b>  ·  HDG: <b>{int(round(ac.heading_deg)):03d}°</b>  ·  "
+            f"DIST: <b>{dst_s}</b>  ·  POS: {format_coord(ac.lat, 'N', 'S')} {format_coord(ac.lon, 'E', 'W')}"
+        )
+        telem.setStyleSheet(f"color:{theme['text_secondary']};font-size:9.5pt;")
+        root.addWidget(telem)
+
+        self.details_loaded.connect(self._on_details_loaded)
+        threading.Thread(
+            target=lambda: self.details_loaded.emit(fetch_aircraft_details(ac)),
+            daemon=True,
+        ).start()
+
+    def _on_details_loaded(self, data: Dict[str, Any]) -> None:
+        s = UI_STRINGS.get(self.language, UI_STRINGS["en"])
+        if data.get("registration"):
+            self._info_labels["reg"].setText(str(data["registration"]))
+        if data.get("type_full"):
+            self._info_labels["type"].setText(str(data["type_full"]))
+        if data.get("operator"):
+            self._info_labels["operator"].setText(str(data["operator"]))
+        if data.get("route"):
+            self._info_labels["route"].setText(str(data["route"]))
+        if data.get("manufacturer"):
+            self._info_labels["mfr"].setText(str(data["manufacturer"]))
+
+        img_bytes = data.get("photo_bytes")
+        if img_bytes:
+            pix = QPixmap()
+            if pix.loadFromData(img_bytes):
+                scaled = pix.scaled(
+                    580,
+                    250,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                self.lbl_photo.setPixmap(scaled)
+                self.lbl_photo.setText("")
+            else:
+                self.lbl_photo.setText(s["det_no_photo"])
+        else:
+            self.lbl_photo.setText(data.get("error") or s["det_no_photo"])
+
+        photographer = data.get("photographer") or ""
+        if photographer:
+            self.lbl_credit.setText(f"Photo © {photographer} via Planespotters.net (RAM only)")
+        else:
+            self.lbl_credit.setText("Source: Planespotters.net Public Photo API + hexdb.io")
+
+
 class ConfigDialog(QDialog):
-    """Tabbed configuration dialog for Station, Font Size, Units, Weather, Airports & Web UI."""
+    """Tabbed configuration dialog for Station, Map Underlay, Font Size, Units, Weather, Airports & Web UI."""
 
     def __init__(
         self,
@@ -1739,17 +3364,17 @@ class ConfigDialog(QDialog):
         )
         lang = cfg.get("language", "en")
         self.setWindowTitle(UI_STRINGS.get(lang, UI_STRINGS["en"])["cfg_title"])
-        self.resize(820, 630)
-        self.setMaximumSize(1240, 690)
+        self.resize(880, 650)
+        self.setMaximumSize(1240, 695)
 
         root = QVBoxLayout(self)
         tabs = QTabWidget()
 
-        # Tab 1: Station, Units, Font Size & Display (compact 2-column grid for 1280x720)
+        # Tab 1: Station, Units, Font Size, Weather & OSM Map Underlay
         tab_station = QWidget()
         g1 = QGridLayout(tab_station)
         g1.setHorizontalSpacing(14)
-        g1.setVerticalSpacing(10)
+        g1.setVerticalSpacing(8)
 
         self.lang_combo = QComboBox()
         self.lang_combo.addItem("English (Default)", "en")
@@ -1827,12 +3452,62 @@ class ConfigDialog(QDialog):
         g1.addWidget(self.wx_chk, 5, 2, 1, 2)
         g1.addWidget(self.coast_chk, 6, 0, 1, 2)
         g1.addWidget(self.sweep_chk, 6, 2, 1, 2)
-        g1.setRowStretch(7, 1)
-        tabs.addTab(tab_station, "Station & Display")
 
-        # Tab 2: Custom Airports & Runways
+        # OpenStreetMap Radar Underlay controls
+        self.map_chk = QCheckBox("Show OpenStreetMap Radar Underlay [B]")
+        self.map_chk.setChecked(bool(cfg.get("show_map_underlay", False)))
+        self.map_style_combo = QComboBox()
+        self.map_style_combo.addItem("Dark ATC Tint (low glare)", "dark-atc")
+        self.map_style_combo.addItem("Original OpenStreetMap", "osm")
+        self.map_style_combo.setCurrentIndex(1 if cfg.get("map_style") == "osm" else 0)
+
+        op_row = QHBoxLayout()
+        self.map_opacity_slider = QSlider(Qt.Orientation.Horizontal)
+        self.map_opacity_slider.setRange(0, 100)
+        self.map_opacity_slider.setValue(int(cfg.get("map_opacity", 45)))
+        self.map_opacity_lbl = QLabel(f"{self.map_opacity_slider.value()}%")
+        self.map_opacity_lbl.setMinimumWidth(40)
+        self.map_opacity_slider.valueChanged.connect(lambda v: self.map_opacity_lbl.setText(f"{v}%"))
+        op_row.addWidget(self.map_opacity_slider, stretch=1)
+        op_row.addWidget(self.map_opacity_lbl)
+
+        self.map_tile_dir_edit = QLineEdit(str(cfg.get("map_tile_dir", DEFAULT_TILE_DIR)))
+        self.map_tile_dir_edit.setPlaceholderText("Folder with {z}/{x}/{y}.png or *.mbtiles")
+
+        g1.addWidget(self.map_chk, 7, 0, 1, 2)
+        g1.addWidget(QLabel("Map Style:"), 7, 2)
+        g1.addWidget(self.map_style_combo, 7, 3)
+        g1.addWidget(QLabel("Map Opacity:"), 8, 0)
+        g1.addLayout(op_row, 8, 1, 1, 3)
+        g1.addWidget(QLabel("Offline Tile Dir:"), 9, 0)
+        g1.addWidget(self.map_tile_dir_edit, 9, 1, 1, 3)
+        g1.setRowStretch(10, 1)
+        tabs.addTab(tab_station, "General & Map")
+
+        # Tab 2: Custom Airports & Runways (with City / ICAO Search)
         tab_apts = QWidget()
         v2 = QVBoxLayout(tab_apts)
+        search_row = QHBoxLayout()
+        self.apt_search_edit = QLineEdit()
+        self.apt_search_edit.setPlaceholderText("Search city, airport name, ICAO or IATA (e.g. Vienna, Munich, LOWI)...")
+        btn_search_apt = QPushButton("Search")
+        btn_search_apt.clicked.connect(self._search_airports_catalog)
+        self.apt_search_edit.returnPressed.connect(self._search_airports_catalog)
+        search_row.addWidget(self.apt_search_edit, stretch=1)
+        search_row.addWidget(btn_search_apt)
+        v2.addLayout(search_row)
+
+        self.search_results_list = QListWidget()
+        self.search_results_list.setMaximumHeight(115)
+        self.search_results_list.setVisible(False)
+        self.search_results_list.itemDoubleClicked.connect(self._save_search_result)
+        v2.addWidget(self.search_results_list)
+
+        self.btn_save_found = QPushButton("Save Selected Search Result to My Airports")
+        self.btn_save_found.setVisible(False)
+        self.btn_save_found.clicked.connect(lambda: self._save_search_result(self.search_results_list.currentItem()))
+        v2.addWidget(self.btn_save_found)
+
         self.apt_list = QListWidget()
         self._refresh_apt_list()
         v2.addWidget(self.apt_list, stretch=1)
@@ -1877,15 +3552,30 @@ class ConfigDialog(QDialog):
         v2.addLayout(apt_btns)
         tabs.addTab(tab_apts, "Airports & Runways")
 
-        # Tab 3: Feeds, AIO v2 & Local Web UI
+        # Tab 3: Data Sources, AIO v2 Hardware & Local Web UI
         tab_feeds = QWidget()
         f3 = QFormLayout(tab_feeds)
 
+        self.online_src_combo = QComboBox()
+        self.online_src_combo.addItem("Airplanes.live (Primary point API)", "airplanes.live")
+        self.online_src_combo.addItem("ADSB.lol (Open point API)", "adsb.lol")
+        self.online_src_combo.addItem("ADSB.fi (Open distance API)", "adsb.fi")
+        cur_src = str(cfg.get("online_source", "airplanes.live"))
+        for i in range(self.online_src_combo.count()):
+            if self.online_src_combo.itemData(i) == cur_src:
+                self.online_src_combo.setCurrentIndex(i)
+                break
+        f3.addRow("Online Feed:", self.online_src_combo)
+
+        self.fallback_chk = QCheckBox("Auto-fallback to other open APIs if primary feed fails")
+        self.fallback_chk.setChecked(bool(cfg.get("online_auto_fallback", True)))
+        f3.addRow(self.fallback_chk)
+
         self.feed_combo = QComboBox()
-        self.feed_combo.addItem("readsb / dump1090 aircraft.json", "json")
         self.feed_combo.addItem("Mode-S Beast TCP (Port 30005)", "beast")
-        self.feed_combo.setCurrentIndex(0 if cfg["local_feed_type"] == "json" else 1)
-        f3.addRow("Local Feed:", self.feed_combo)
+        self.feed_combo.addItem("readsb / dump1090 aircraft.json", "json")
+        self.feed_combo.setCurrentIndex(0 if cfg["local_feed_type"] == "beast" else 1)
+        f3.addRow("Local SDR Feed:", self.feed_combo)
 
         self.json_edit = QLineEdit(str(cfg["local_json_url"]))
         self.beast_host_edit = QLineEdit(str(cfg["local_beast_host"]))
@@ -1896,9 +3586,17 @@ class ConfigDialog(QDialog):
         f3.addRow("Beast Host:", self.beast_host_edit)
         f3.addRow("Beast Port:", self.beast_port_spin)
 
-        self.aio_chk = QCheckBox("AIO v2 Hook (aiov2_ctl SDR on/off in Local mode)")
+        self.autolaunch_chk = QCheckBox("Auto-launch readsb/dump1090 on demand in Local mode (Zero-Autostart)")
+        self.autolaunch_chk.setChecked(bool(cfg.get("local_auto_launch_decoder", True)))
+        f3.addRow(self.autolaunch_chk)
+
+        self.aio_chk = QCheckBox("AIO v2 SDR Hook (aiov2_ctl SDR on/off + 2s USB wait)")
         self.aio_chk.setChecked(bool(cfg["aiov2_sdr_control"]))
         f3.addRow(self.aio_chk)
+
+        self.aio_gps_chk = QCheckBox("AIO v2 GPS Hook (aiov2_ctl GPS on + Polkit gpsd / NMEA)")
+        self.aio_gps_chk.setChecked(bool(cfg.get("aiov2_gps_control", True)))
+        f3.addRow(self.aio_gps_chk)
 
         self.web_chk = QCheckBox("Enable Browser Settings UI (http://localhost:<port>)")
         self.web_chk.setChecked(bool(cfg.get("web_ui_enabled", True)))
@@ -1917,12 +3615,12 @@ class ConfigDialog(QDialog):
         status_row = QHBoxLayout()
         lbl_wstat = QLabel(web_ui_status or "—")
         lbl_wstat.setWordWrap(True)
-        btn_open_web = QPushButton("Open Browser")
-        btn_open_web.clicked.connect(lambda: webbrowser.open(self._web_ui_url))
+        btn_open_web = QPushButton("Open in Firefox")
+        btn_open_web.clicked.connect(lambda: open_url_in_browser(self._web_ui_url))
         status_row.addWidget(lbl_wstat, stretch=1)
         status_row.addWidget(btn_open_web)
         f3.addRow("Web UI Status:", status_row)
-        tabs.addTab(tab_feeds, "Feeds & Hardware")
+        tabs.addTab(tab_feeds, "Data Sources & Hardware")
 
         root.addWidget(tabs)
         buttons = QDialogButtonBox(
@@ -1931,6 +3629,41 @@ class ConfigDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
+
+    def _search_airports_catalog(self) -> None:
+        q = self.apt_search_edit.text().strip()
+        results = search_airports_catalog(q, limit=25)
+        self.search_results_list.clear()
+        for a in results:
+            rw = ", ".join(f"{int(round(r['heading_deg']))}°" for r in a.get("runways", []))
+            city = a.get("city", "")
+            iata = f"/{a['iata']}" if a.get("iata") else ""
+            txt = f"{a['icao']}{iata} — {a['name']} ({city}) · RWY: {rw}"
+            item = QListWidgetItem(txt)
+            item.setData(Qt.ItemDataRole.UserRole, a)
+            self.search_results_list.addItem(item)
+        has_res = len(results) > 0
+        self.search_results_list.setVisible(has_res)
+        self.btn_save_found.setVisible(has_res)
+        if has_res:
+            self.search_results_list.setCurrentRow(0)
+
+    def _save_search_result(self, item: Optional[QListWidgetItem]) -> None:
+        if not item:
+            return
+        a = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(a, dict):
+            return
+        entry = {
+            "icao": a["icao"],
+            "name": a["name"],
+            "lat": float(a["lat"]),
+            "lon": float(a["lon"]),
+            "runways": list(a.get("runways") or [{"heading_deg": 90.0, "length_nm": 1.8}]),
+        }
+        self.airports = [entry] + [x for x in self.airports if x["icao"] != entry["icao"]]
+        self._refresh_apt_list()
+        self._rebuild_preset_combo()
 
     def _rebuild_preset_combo(self) -> None:
         self.preset_combo.blockSignals(True)
@@ -2034,15 +3767,23 @@ class ConfigDialog(QDialog):
         out["center_label"] = self.lbl_edit.text().strip()[:12] or "CENTER"
         out["weather_icao"] = re.sub(r"[^A-Z0-9]", "", self.wx_icao_edit.text().upper())[:4]
         out["poll_interval_sec"] = self.poll_spin.value()
+        out["online_source"] = str(self.online_src_combo.currentData() or "airplanes.live")
+        out["online_auto_fallback"] = self.fallback_chk.isChecked()
         out["local_feed_type"] = self.feed_combo.currentData()
         out["local_json_url"] = self.json_edit.text().strip()
         out["local_beast_host"] = self.beast_host_edit.text().strip() or "127.0.0.1"
         out["local_beast_port"] = self.beast_port_spin.value()
+        out["local_auto_launch_decoder"] = self.autolaunch_chk.isChecked()
         out["aiov2_sdr_control"] = self.aio_chk.isChecked()
+        out["aiov2_gps_control"] = self.aio_gps_chk.isChecked()
         out["show_airports"] = self.apt_chk.isChecked()
         out["show_weather"] = self.wx_chk.isChecked()
         out["show_coastlines"] = self.coast_chk.isChecked()
         out["show_sweep"] = self.sweep_chk.isChecked()
+        out["show_map_underlay"] = self.map_chk.isChecked()
+        out["map_opacity"] = int(self.map_opacity_slider.value())
+        out["map_style"] = str(self.map_style_combo.currentData() or "dark-atc")
+        out["map_tile_dir"] = self.map_tile_dir_edit.text().strip() or str(DEFAULT_TILE_DIR)
         out["web_ui_enabled"] = self.web_chk.isChecked()
         out["web_ui_host"] = str(self.web_host_combo.currentData() or "127.0.0.1")
         out["web_ui_port"] = self.web_port_spin.value()
@@ -2071,6 +3812,8 @@ class MainWindow(QMainWindow):
         self.weather_loading: bool = False
 
         self.aio = AioV2Controller()
+        self.decoder_mgr = LocalDecoderManager()
+        self.tile_provider = TileProvider(str(self.cfg.get("map_tile_dir", DEFAULT_TILE_DIR)))
         self.beast = BeastTcpReader()
         self.demo = DemoTrafficSimulator(self.cfg["center_lat"], self.cfg["center_lon"])
         self.signals = DataFetcherSignals()
@@ -2079,10 +3822,15 @@ class MainWindow(QMainWindow):
         self.signals.gps_ready.connect(self._on_gps_ready)
         self.signals.weather_ready.connect(self._on_weather_ready)
         self.signals.web_config_updated.connect(self._apply_external_config)
+        self.signals.tile_ready.connect(self._on_tile_ready)
 
         self.web_ui = LocalWebConfigServer(
             get_cfg=lambda: dict(self.cfg),
             on_update=lambda next_cfg: self.signals.web_config_updated.emit(next_cfg),
+            tile_provider=self.tile_provider,
+            gps_query_fn=lambda: query_uconsole_gps(
+                self.aio, bool(self.cfg.get("aiov2_gps_control", True))
+            ),
         )
 
         self._build_ui()
@@ -2149,7 +3897,8 @@ class MainWindow(QMainWindow):
         h_layout.setContentsMargins(0, 0, 0, 0)
         h_layout.setSpacing(0)
 
-        self.scope = RadarScopeWidget()
+        self.scope = RadarScopeWidget(tile_provider=self.tile_provider)
+        self.scope.on_tile_loaded_cb = lambda: self.signals.tile_ready.emit()
         self.scope.aircraft_selected.connect(self._select_aircraft)
         self.scope.zoom_requested.connect(self._step_range)
         h_layout.addWidget(self.scope)
@@ -2174,8 +3923,8 @@ class MainWindow(QMainWindow):
 
         self.ctrl_frame = QFrame()
         cl = QHBoxLayout(self.ctrl_frame)
-        cl.setContentsMargins(6, 3, 6, 3)
-        cl.setSpacing(3)
+        cl.setContentsMargins(5, 3, 5, 3)
+        cl.setSpacing(2)
 
         self.btn_zoom_in = QPushButton("-")
         self.btn_zoom_out = QPushButton("+")
@@ -2183,6 +3932,7 @@ class MainWindow(QMainWindow):
         self.btn_theme = QPushButton("T")
         self.btn_labels = QPushButton("L")
         self.btn_units = QPushButton("U")
+        self.btn_map = QPushButton("B:MAP")
         self.btn_weather = QPushButton("W:WX")
         self.btn_gps = QPushButton("G:GPS")
         self.btn_cfg = QPushButton("[C]")
@@ -2193,13 +3943,15 @@ class MainWindow(QMainWindow):
         self.btn_theme.clicked.connect(self._cycle_theme)
         self.btn_labels.clicked.connect(self._cycle_label_mode)
         self.btn_units.clicked.connect(self._toggle_units)
+        self.btn_map.clicked.connect(self._toggle_map_underlay)
         self.btn_weather.clicked.connect(self._toggle_weather)
         self.btn_gps.clicked.connect(self._trigger_gps)
         self.btn_cfg.clicked.connect(self._open_config)
 
         for btn in (
             self.btn_zoom_in, self.btn_zoom_out, self.btn_mode, self.btn_theme,
-            self.btn_labels, self.btn_units, self.btn_weather, self.btn_gps, self.btn_cfg,
+            self.btn_labels, self.btn_units, self.btn_map, self.btn_weather,
+            self.btn_gps, self.btn_cfg,
         ):
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             cl.addWidget(btn)
@@ -2253,12 +4005,18 @@ class MainWindow(QMainWindow):
         dl.setSpacing(4)
 
         hdr_row = QHBoxLayout()
+        hdr_row.setSpacing(8)
         self.lbl_det_title = QLabel()
+        self.btn_det_details = QPushButton("Details")
+        self.btn_det_details.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_det_details.setVisible(False)
+        self.btn_det_details.clicked.connect(self._open_aircraft_details)
         self.lbl_det_squawk = QLabel("")
         self.lbl_det_squawk.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
         hdr_row.addWidget(self.lbl_det_title, stretch=1)
+        hdr_row.addWidget(self.btn_det_details)
         hdr_row.addWidget(self.lbl_det_squawk)
         dl.addLayout(hdr_row)
 
@@ -2389,7 +4147,11 @@ class MainWindow(QMainWindow):
         self._refresh_weather_bar()
         self._refresh_header_labels()
 
+    def _on_tile_ready(self) -> None:
+        self.scope._on_tile_ready()
+
     def _sync_scope_settings(self) -> None:
+        self.tile_provider.set_tile_dir(str(self.cfg.get("map_tile_dir", DEFAULT_TILE_DIR)))
         self.scope.range_nm = int(self.cfg["range_nm"])
         self.scope.language = str(self.cfg.get("language", "en"))
         self.scope.label_mode = str(self.cfg["label_mode"])
@@ -2401,6 +4163,9 @@ class MainWindow(QMainWindow):
         self.scope.show_airports = bool(self.cfg["show_airports"])
         self.scope.show_coastlines = bool(self.cfg["show_coastlines"])
         self.scope.show_sweep = bool(self.cfg["show_sweep"])
+        self.scope.show_map_underlay = bool(self.cfg.get("show_map_underlay", False))
+        self.scope.map_opacity = max(0, min(100, int(self.cfg.get("map_opacity", 45))))
+        self.scope.map_style = str(self.cfg.get("map_style", "dark-atc"))
         self.scope.airports = list(self.cfg.get("airports", default_airports()))
         self.scope.update()
         self._refresh_weather_bar()
@@ -2411,8 +4176,18 @@ class MainWindow(QMainWindow):
         if mode == "local":
             on, msg = self.aio.set_sdr(True, bool(self.cfg["aiov2_sdr_control"]))
             self.sdr_rail_on = on
-            if msg:
-                self._set_notice(msg)
+            notices = [msg] if msg else []
+            if bool(self.cfg.get("local_auto_launch_decoder", True)):
+                ok_dec, dec_msg = self.decoder_mgr.ensure_running(
+                    beast_host=str(self.cfg.get("local_beast_host", "127.0.0.1")),
+                    beast_port=int(self.cfg.get("local_beast_port", 30005)),
+                    json_url=str(self.cfg.get("local_json_url", "")),
+                    feed_type=str(self.cfg.get("local_feed_type", "beast")),
+                )
+                if dec_msg:
+                    notices.append(dec_msg)
+            if notices:
+                self._set_notice(" · ".join(notices))
             if self.cfg["local_feed_type"] == "beast":
                 self.beast.start(
                     self.cfg["local_beast_host"],
@@ -2424,6 +4199,7 @@ class MainWindow(QMainWindow):
                 self.beast.stop()
         else:
             self.beast.stop()
+            self.decoder_mgr.stop()
             if self.aio.rail_turned_on_by_app:
                 on, msg = self.aio.set_sdr(False, True)
                 self.sdr_rail_on = on
@@ -2539,8 +4315,12 @@ class MainWindow(QMainWindow):
         now = time.time()
 
         if mode == "online":
+            pref = str(self.cfg.get("online_source", "airplanes.live"))
+            allow_fb = bool(self.cfg.get("online_auto_fallback", True))
+            ordered = [pref] + ([k for k in ONLINE_SOURCES if k != pref] if allow_fb else [])
             last_err = "No online API reachable"
-            for src_name, tmpl in ONLINE_ENDPOINTS:
+            for key in ordered:
+                src_name, tmpl = ONLINE_ENDPOINTS_MAP[key]
                 url = tmpl.format(lat=c_lat, lon=c_lon, dist=rng)
                 try:
                     payload = fetch_json_url(url, timeout=5.5)
@@ -2557,19 +4337,34 @@ class MainWindow(QMainWindow):
 
         if mode == "local":
             target = str(self.cfg["local_json_url"]).strip()
-            try:
-                if target.startswith(("http://", "https://")):
-                    payload = fetch_json_url(target, timeout=3.0)
-                else:
-                    with open(target, "r", encoding="utf-8") as fh:
-                        payload = json.load(fh)
-                raw_list = payload.get("aircraft") or payload.get("ac") or []
-                parsed = self._parse_adsb_list(raw_list, c_lat, c_lon, "LOCAL-SDR", now)
-                self.signals.data_ready.emit(parsed, "")
-            except Exception as exc:
-                self.signals.error_occurred.emit(
-                    f"Local feed unreachable ({target}): {exc}"
-                )
+            candidates: List[str] = [target] if target else []
+            for fallback_path in (
+                self.decoder_mgr.json_file_path,
+                "/run/readsb/aircraft.json",
+                "/run/dump1090-fa/aircraft.json",
+                "/run/dump1090-mutability/aircraft.json",
+            ):
+                if fallback_path and fallback_path not in candidates and os.path.exists(fallback_path):
+                    candidates.append(fallback_path)
+            last_exc: Optional[Exception] = None
+            for cand in candidates:
+                try:
+                    if cand.startswith(("http://", "https://")):
+                        payload = fetch_json_url(cand, timeout=2.5)
+                    else:
+                        with open(cand, "r", encoding="utf-8") as fh:
+                            payload = json.load(fh)
+                    raw_list = payload.get("aircraft") or payload.get("ac") or []
+                    parsed = self._parse_adsb_list(raw_list, c_lat, c_lon, "LOCAL-SDR", now)
+                    self.signals.data_ready.emit(parsed, "")
+                    return
+                except Exception as exc:
+                    last_exc = exc
+            hint = (
+                "No local readsb/dump1090 running — install readsb (sudo apt install readsb) "
+                "or switch Local Feed to Beast :30005, or press [M] for Online/Demo."
+            )
+            self.signals.error_occurred.emit(f"Local feed unreachable ({target}): {hint}")
 
     def _parse_adsb_list(
         self, raw_list: List[Dict[str, Any]], c_lat: float, c_lon: float, src: str, now: float
@@ -2658,26 +4453,29 @@ class MainWindow(QMainWindow):
             self.btn_theme.setText(f"T:{theme_short}")
             self.btn_labels.setText(f"L:{lbl_map[self.cfg['label_mode']][:3]}")
             self.btn_units.setText("U:km" if self.cfg["units"] == "metric" else "U:NM")
+            self.btn_map.setText("B:MAP")
             self.btn_weather.setText("W:WX")
             self.btn_gps.setText("G:GPS")
         else:
-            self.btn_mode.setText(f"[M] {mode_map[self.cfg['mode']]}")
-            self.btn_theme.setText(f"[T] {theme_short}")
-            self.btn_labels.setText(f"[L] {lbl_map[self.cfg['label_mode']]}")
-            self.btn_units.setText("[U] km" if self.cfg["units"] == "metric" else "[U] NM")
-            self.btn_weather.setText("[W] WX")
-            self.btn_gps.setText("[G] GPS")
+            self.btn_mode.setText(f"[M]{mode_short}")
+            self.btn_theme.setText(f"[T]{theme_short}")
+            self.btn_labels.setText(f"[L]{lbl_map[self.cfg['label_mode']][:3]}")
+            self.btn_units.setText("[U]km" if self.cfg["units"] == "metric" else "[U]NM")
+            self.btn_map.setText("[B]MAP")
+            self.btn_weather.setText("[W]WX")
+            self.btn_gps.setText("[G]GPS")
 
-        wx_on = bool(self.cfg.get("show_weather", True))
-        self.btn_weather.setStyleSheet(
+        active_btn_css = (
             f"background-color:{t['bg_selected']};color:{t['accent']};border:1px solid {t['accent']};"
-            if wx_on
-            else ""
         )
-        self.btn_units.setStyleSheet(
-            f"background-color:{t['bg_selected']};color:{t['accent']};border:1px solid {t['accent']};"
-            if self.cfg["units"] == "metric"
-            else ""
+        wx_on = bool(self.cfg.get("show_weather", True))
+        map_on = bool(self.cfg.get("show_map_underlay", False))
+        self.btn_map.setStyleSheet(active_btn_css if map_on else "")
+        self.btn_weather.setStyleSheet(active_btn_css if wx_on else "")
+        self.btn_units.setStyleSheet(active_btn_css if self.cfg["units"] == "metric" else "")
+        self.btn_det_details.setText(s["btn_details"])
+        self.btn_det_details.setStyleSheet(
+            f"background-color:{t['bg_panel']};color:{t['accent']};border:1px solid {t['accent']};padding:2px 8px;"
         )
 
         self.table.setHorizontalHeaderLabels(
@@ -2784,11 +4582,13 @@ class MainWindow(QMainWindow):
         ac = next((a for a in self.aircraft_visible if a.icao == self.selected_icao), None)
         if not ac:
             self.lbl_det_title.setText(s["no_target"])
+            self.btn_det_details.setVisible(False)
             self.lbl_det_squawk.setText("")
             for lbl in self.det_fields.values():
                 lbl.setText("—")
             return
 
+        self.btn_det_details.setVisible(True)
         extra = " · ".join(x for x in (ac.aircraft_type, ac.registration) if x)
         self.lbl_det_title.setText(
             f"<b style='font-size:{title_pt}pt;color:{t['accent']}'>{ac.callsign or ac.icao}</b>  "
@@ -2895,6 +4695,25 @@ class MainWindow(QMainWindow):
         if self.cfg["show_weather"]:
             self._poll_weather()
 
+    def _toggle_map_underlay(self) -> None:
+        self.cfg["show_map_underlay"] = not bool(self.cfg.get("show_map_underlay", False))
+        save_config(self.cfg)
+        self._sync_scope_settings()
+
+    def _open_aircraft_details(self) -> None:
+        ac = next((a for a in self.aircraft_visible if a.icao == self.selected_icao), None)
+        if not ac:
+            return
+        t = THEMES.get(self.cfg["theme"], THEMES["atc-green"])
+        dlg = AircraftDetailsDialog(
+            ac=ac,
+            theme=t,
+            units=str(self.cfg.get("units", "aviation")),
+            language=str(self.cfg.get("language", "en")),
+            parent=self,
+        )
+        dlg.exec()
+
     def _cycle_sort(self) -> None:
         order = ["distance", "altitude", "speed", "callsign"]
         nxt = order[(order.index(self.sort_key) + 1) % len(order)]
@@ -2904,8 +4723,9 @@ class MainWindow(QMainWindow):
 
     def _trigger_gps(self) -> None:
         self._set_notice(self._tr()["gps_query"])
+        allow_hook = bool(self.cfg.get("aiov2_gps_control", True))
         threading.Thread(
-            target=lambda: self.signals.gps_ready.emit(*query_gpsd_once()),
+            target=lambda: self.signals.gps_ready.emit(*query_uconsole_gps(self.aio, allow_hook)),
             daemon=True,
         ).start()
 
@@ -2973,6 +4793,8 @@ class MainWindow(QMainWindow):
             self._cycle_label_mode()
         elif key == Qt.Key.Key_U:
             self._toggle_units()
+        elif key == Qt.Key.Key_B:
+            self._toggle_map_underlay()
         elif key == Qt.Key.Key_W:
             self._toggle_weather()
         elif key == Qt.Key.Key_S:
@@ -2997,8 +4819,11 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:  # type: ignore[override]
         self.web_ui.stop()
         self.beast.stop()
+        self.decoder_mgr.stop()
         if self.aio.rail_turned_on_by_app:
             self.aio.set_sdr(False, True)
+        if self.aio.gps_turned_on_by_app:
+            self.aio.set_gps(False, True)
         save_config(self.cfg)
         super().closeEvent(event)
 

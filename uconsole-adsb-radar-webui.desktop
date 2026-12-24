@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=uConsole ADS-B Web UI
+GenericName=ADS-B Radar Browser Settings
+Comment=Open the uConsole ADS-B Radar Web Settings UI (http://localhost:8088) in Firefox
+Exec=uconsole-adsb-radar-webui
+Icon=uconsole-adsb-radar
+Terminal=false
+Categories=Network;Utility;HamRadio;
+Keywords=ADSB;Radar;Settings;WebUI;uConsole;
+StartupNotify=true
