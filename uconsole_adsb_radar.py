@@ -75,6 +75,7 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QDoubleSpinBox,
     QFormLayout,
     QFrame,
     QGridLayout,
@@ -86,6 +87,7 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QPushButton,
+    QScrollArea,
     QSlider,
     QSpinBox,
     QTableWidget,
@@ -105,7 +107,8 @@ NM_TO_KM = 1.852
 FT_TO_M = 0.3048
 KT_TO_KMH = 1.852
 FPM_TO_MS = 0.00508
-RANGE_STEPS = [10, 25, 50, 100, 200]
+AIRPORT_RANGE_NM = round(4.0 / NM_TO_KM, 4)  # 2.1598 NM = exact 4 km (rings 1 / 2 / 3 / 4 km)
+RANGE_STEPS = [AIRPORT_RANGE_NM, 10.0, 25.0, 50.0, 100.0, 200.0]
 LABEL_MODES = ["full", "callsign", "trails", "minimal"]
 DATA_MODES = ["online", "local", "demo"]
 ONLINE_SOURCES = ["airplanes.live", "adsb.lol", "adsb.fi"]
@@ -421,8 +424,10 @@ def default_config() -> Dict[str, Any]:
         "mode": "online",
         "online_source": "airplanes.live",
         "online_auto_fallback": True,
-        "range_nm": 50,
-        "startup_range_nm": 50,
+        "range_nm": 50.0,
+        "startup_range_nm": 50.0,
+        "custom_rings_enabled": False,
+        "custom_rings": [1.0, 2.0, 3.0, 4.0],
         "theme": "atc-green",
         "label_mode": "full",
         "units": "aviation",
@@ -494,6 +499,52 @@ def sanitize_airports(raw_list: Any) -> List[Dict[str, Any]]:
     return cleaned
 
 
+def match_range_step(raw: Any, fallback: float = 50.0) -> float:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return fallback
+    for step in RANGE_STEPS:
+        if abs(val - step) < 0.06:
+            return float(step)
+    return fallback
+
+
+def sanitize_custom_rings(raw: Any) -> List[float]:
+    default_vals = [1.0, 2.0, 3.0, 4.0]
+    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        return default_vals
+    parsed: List[float] = []
+    for i, item in enumerate(raw):
+        try:
+            v = float(item)
+        except (TypeError, ValueError):
+            v = default_vals[i]
+        parsed.append(round(max(0.2, min(400.0, v)), 2))
+    parsed.sort()
+    for i in range(1, 4):
+        if parsed[i] <= parsed[i - 1]:
+            parsed[i] = round(min(400.0, parsed[i - 1] + 0.2), 2)
+    return parsed
+
+
+def effective_range_nm(cfg: Dict[str, Any]) -> float:
+    if bool(cfg.get("custom_rings_enabled", False)):
+        rings = sanitize_custom_rings(cfg.get("custom_rings"))
+        outer = rings[3]
+        return max(0.2, outer / NM_TO_KM if cfg.get("units") == "metric" else outer)
+    try:
+        return max(0.2, float(cfg.get("range_nm", 50.0)))
+    except (TypeError, ValueError):
+        return 50.0
+
+
+def format_distance_short(val: float, suffix: str) -> str:
+    if abs(val - round(val)) < 0.05:
+        return f"{int(round(val))}{suffix}"
+    return f"{val:.1f}{suffix}"
+
+
 def load_config() -> Dict[str, Any]:
     cfg = default_config()
     if CONFIG_PATH.exists():
@@ -524,12 +575,10 @@ def load_config() -> Dict[str, Any]:
     except (TypeError, ValueError):
         op = 45
     cfg["map_opacity"] = max(0, min(100, op))
-    try:
-        sr = int(cfg.get("startup_range_nm", cfg.get("range_nm", 50)))
-    except (TypeError, ValueError):
-        sr = 50
-    cfg["startup_range_nm"] = sr if sr in RANGE_STEPS else 50
+    cfg["startup_range_nm"] = match_range_step(cfg.get("startup_range_nm", cfg.get("range_nm", 50.0)), 50.0)
     cfg["range_nm"] = cfg["startup_range_nm"]
+    cfg["custom_rings_enabled"] = bool(cfg.get("custom_rings_enabled", False))
+    cfg["custom_rings"] = sanitize_custom_rings(cfg.get("custom_rings"))
     cfg["show_weather"] = bool(cfg.get("show_weather", True))
     cfg["show_map_underlay"] = bool(cfg.get("show_map_underlay", False))
     cfg["online_auto_fallback"] = bool(cfg.get("online_auto_fallback", True))
@@ -1111,6 +1160,21 @@ WEB_UI_HTML = r"""<!doctype html>
       </div>
 
       <div class="panel">
+        <h2>Custom Radar Rings (Radius R1–R4)</h2>
+        <div class="checks" style="margin-top:0;margin-bottom:12px;">
+          <label><input type="checkbox" id="custom_rings_enabled"/> Use Custom Ring Radii (R1–R4 in active unit: km or NM)</label>
+          <button type="button" class="btn-sec" style="padding:5px 10px;font-size:12px;" onclick="presetRings1234()">Preset 1 / 2 / 3 / 4</button>
+        </div>
+        <div class="grid" style="grid-template-columns:repeat(4, minmax(110px, 1fr));">
+          <div><label>Ring 1 (inner)</label><input id="ring_1" type="number" step="0.5" min="0.2" max="400"/></div>
+          <div><label>Ring 2</label><input id="ring_2" type="number" step="0.5" min="0.2" max="400"/></div>
+          <div><label>Ring 3</label><input id="ring_3" type="number" step="0.5" min="0.2" max="400"/></div>
+          <div><label>Ring 4 (outer)</label><input id="ring_4" type="number" step="0.5" min="0.2" max="400"/></div>
+        </div>
+        <div class="hint">Ring values define the distance from radar center (radius). Ring 4 sets the outer scope edge. Pressing <code>+</code>/<code>-</code> on the radar returns to standard zoom steps (including the 1/2/3/4 km airport zoom).</div>
+      </div>
+
+      <div class="panel">
         <h2>Web UI Server</h2>
         <div class="grid">
           <div>
@@ -1209,7 +1273,7 @@ WEB_UI_HTML = r"""<!doctype html>
           <label><input type="checkbox" id="aiov2_sdr_control"/> AIO v2 SDR Power Hook (<code>aiov2_ctl SDR on/off</code> + 2s USB wait)</label>
           <label><input type="checkbox" id="aiov2_gps_control"/> AIO v2 GPS Power Hook (<code>aiov2_ctl GPS on</code> + Polkit gpsd / NMEA)</label>
         </div>
-        <div class="hint">Note: <code>ak-rex/adsb-radar</code> is a standalone GUI app and does not expose <code>:8080/data/aircraft.json</code>. For Local SDR inside this app, install <code>readsb</code> (<code>sudo apt install readsb</code>) — with Zero-Autostart enabled it launches automatically only when you switch to Local mode.</div>
+        <div class="hint">For Local SDR inside this app, install <code>readsb</code> and <code>rtl-sdr</code> (via <code>install.sh</code> or APT) — with Zero-Autostart enabled, the app launches the decoder on demand only in Local mode (automatically using an <code>rtl_sdr | readsb --device-type ifile</code> pipeline on Debian 13 / Parrot 7.5 if APT <code>readsb</code> was built without native <code>rtlsdr</code>).</div>
       </div>
     </section>
 
@@ -1265,6 +1329,7 @@ WEB_UI_HTML = r"""<!doctype html>
           <div style="margin-top:12px;">
             <label>Startup Range</label>
             <select id="startup_range_nm">
+              <option value="2.1598">4 km (Rings 1 / 2 / 3 / 4 km · 2.2 NM)</option>
               <option value="10">10 NM (19 km)</option>
               <option value="25">25 NM (46 km)</option>
               <option value="50">50 NM (93 km)</option>
@@ -1325,15 +1390,33 @@ async function loadCfg() {
   const op = Number.isFinite(Number(cfg.map_opacity)) ? Number(cfg.map_opacity) : 45;
   document.getElementById('map_opacity').value = op;
   document.getElementById('map_opacity_val').textContent = op + '%';
-  for (const k of ['show_airports','show_weather','show_coastlines','show_sweep','show_map_underlay','online_auto_fallback','local_auto_launch_decoder','aiov2_sdr_control','aiov2_gps_control']) {
+  for (const k of ['show_airports','show_weather','show_coastlines','show_sweep','show_map_underlay','custom_rings_enabled','online_auto_fallback','local_auto_launch_decoder','aiov2_sdr_control','aiov2_gps_control']) {
     const el = document.getElementById(k);
     if (el) el.checked = Boolean(cfg[k]);
+  }
+  const rings = Array.isArray(cfg.custom_rings) && cfg.custom_rings.length === 4 ? cfg.custom_rings : [1, 2, 3, 4];
+  for (let i = 0; i < 4; i++) {
+    const el = document.getElementById('ring_' + (i + 1));
+    if (el) el.value = rings[i];
+  }
+  const srEl = document.getElementById('startup_range_nm');
+  if (srEl && cfg.startup_range_nm != null) {
+    const numSr = Number(cfg.startup_range_nm);
+    srEl.value = Math.abs(numSr - 2.1598) < 0.06 ? '2.1598' : String(Math.round(numSr));
   }
   document.getElementById('demo_mode_chk').checked = cfg.mode === 'demo';
   syncSourceCards();
   selectLocSource(cfg.location_source || 'manual', true);
   renderAirports();
   setMapCenter(Number(cfg.center_lat) || 50.0379, Number(cfg.center_lon) || 8.5622);
+}
+
+function presetRings1234() {
+  [1, 2, 3, 4].forEach((v, i) => {
+    const el = document.getElementById('ring_' + (i + 1));
+    if (el) el.value = v;
+  });
+  document.getElementById('custom_rings_enabled').checked = true;
 }
 
 function selectDataSource(mode, onlineSource) {
@@ -1663,10 +1746,15 @@ async function saveAll() {
   cfg.poll_interval_sec = parseInt(document.getElementById('poll_interval_sec').value, 10) || 6;
   cfg.local_beast_port = parseInt(document.getElementById('local_beast_port').value, 10) || 30005;
   cfg.web_ui_port = parseInt(document.getElementById('web_ui_port').value, 10) || 8088;
-  cfg.startup_range_nm = parseInt(document.getElementById('startup_range_nm').value, 10) || 50;
+  cfg.startup_range_nm = parseFloat(document.getElementById('startup_range_nm').value) || 50;
   cfg.range_nm = cfg.startup_range_nm;
-  for (const k of ['show_airports','show_weather','show_coastlines','show_sweep','show_map_underlay','online_auto_fallback','local_auto_launch_decoder','aiov2_sdr_control','aiov2_gps_control']) {
+  cfg.custom_rings = [1, 2, 3, 4].map((d, i) => {
+    const v = parseFloat(document.getElementById('ring_' + (i + 1)).value);
+    return Number.isFinite(v) && v > 0 ? v : d;
+  });
+  for (const k of ['show_airports','show_weather','show_coastlines','show_sweep','show_map_underlay','custom_rings_enabled','online_auto_fallback','local_auto_launch_decoder','aiov2_sdr_control','aiov2_gps_control']) {
     const el = document.getElementById(k);
+    if (el) el.checked = Boolean(el.checked);
     if (el) cfg[k] = el.checked;
   }
   const badge = document.getElementById('save_badge');
@@ -1876,14 +1964,14 @@ class LocalWebConfigServer:
                         if "map_opacity" in incoming:
                             next_cfg["map_opacity"] = max(0, min(100, int(incoming["map_opacity"])))
                         if "startup_range_nm" in incoming:
-                            sr = int(incoming["startup_range_nm"])
-                            if sr in RANGE_STEPS:
-                                next_cfg["startup_range_nm"] = sr
-                                next_cfg["range_nm"] = sr
+                            sr = match_range_step(incoming["startup_range_nm"], float(next_cfg.get("startup_range_nm", 50.0)))
+                            next_cfg["startup_range_nm"] = sr
+                            next_cfg["range_nm"] = sr
                         if "range_nm" in incoming:
-                            rn = int(incoming["range_nm"])
-                            if rn in RANGE_STEPS:
-                                next_cfg["range_nm"] = rn
+                            rn = match_range_step(incoming["range_nm"], float(next_cfg.get("range_nm", 50.0)))
+                            next_cfg["range_nm"] = rn
+                        if "custom_rings" in incoming:
+                            next_cfg["custom_rings"] = sanitize_custom_rings(incoming["custom_rings"])
                         for fkey, lo, hi in (("center_lat", -90.0, 90.0), ("center_lon", -180.0, 180.0)):
                             if fkey in incoming:
                                 val = float(incoming[fkey])
@@ -1897,7 +1985,7 @@ class LocalWebConfigServer:
                             next_cfg["web_ui_port"] = max(1024, min(65535, int(incoming["web_ui_port"])))
                         for bkey in (
                             "show_airports", "show_weather", "show_coastlines", "show_sweep",
-                            "show_map_underlay", "online_auto_fallback",
+                            "show_map_underlay", "custom_rings_enabled", "online_auto_fallback",
                             "local_auto_launch_decoder", "aiov2_sdr_control", "aiov2_gps_control",
                         ):
                             if bkey in incoming:
@@ -2017,10 +2105,14 @@ class AioV2Controller:
 
 
 class LocalDecoderManager:
-    """Zero-Autostart on-demand child launcher for readsb / dump1090 (non-root via 20-rtlsdr.rules)."""
+    """Zero-Autostart on-demand child launcher for readsb / dump1090 (non-root via 20-rtlsdr.rules).
+    Automatically falls back to an `rtl_sdr | readsb --device-type ifile` pipeline when Debian/Parrot
+    APT `readsb` is compiled without native `rtlsdr` support.
+    """
 
     def __init__(self) -> None:
         self._proc: Optional[subprocess.Popen] = None
+        self._sdr_proc: Optional[subprocess.Popen] = None
         self._log_fh: Optional[Any] = None
         self._json_dir = Path("/tmp/uconsole-adsb-radar-json")
         self._log_path = self._json_dir / "decoder.log"
@@ -2036,8 +2128,8 @@ class LocalDecoderManager:
         except OSError:
             return False
 
-    def _find_decoder_binary(self) -> Tuple[Optional[str], Optional[str]]:
-        for name in ("readsb", "dump1090-fa", "dump1090-mutability", "dump1090"):
+    def _find_binary(self, names: Tuple[str, ...]) -> Tuple[Optional[str], Optional[str]]:
+        for name in names:
             binary = shutil.which(name)
             if not binary:
                 for directory in ("/usr/bin", "/usr/sbin", "/usr/local/bin"):
@@ -2048,6 +2140,9 @@ class LocalDecoderManager:
             if binary:
                 return name, binary
         return None, None
+
+    def _find_decoder_binary(self) -> Tuple[Optional[str], Optional[str]]:
+        return self._find_binary(("readsb", "dump1090-fa", "dump1090-mutability", "dump1090"))
 
     def _read_error_tail(self) -> str:
         try:
@@ -2060,8 +2155,7 @@ class LocalDecoderManager:
             pass
         return ""
 
-    def _build_decoder_cmd(self, name: str, binary: str, beast_port: int) -> List[str]:
-        help_text = ""
+    def _probe_help(self, binary: str) -> str:
         try:
             res = subprocess.run(
                 [binary, "--help"],
@@ -2071,12 +2165,22 @@ class LocalDecoderManager:
                 timeout=2.5,
                 check=False,
             )
-            help_text = res.stdout or ""
+            return res.stdout or ""
         except Exception:
-            help_text = ""
+            return ""
 
+    def _readsb_has_native_rtlsdr(self, help_text: str) -> bool:
+        if not help_text:
+            return True
+        return "rtlsdr" in help_text.lower()
+
+    def _build_decoder_cmd(
+        self, name: str, binary: str, beast_port: int, help_text: str, use_ifile: bool = False
+    ) -> List[str]:
         cmd: List[str] = [binary]
-        if name == "readsb":
+        if use_ifile:
+            cmd.extend(["--device-type", "ifile", "--ifile", "-", "--iformat", "UC8"])
+        elif name == "readsb":
             if (not help_text) or ("--device-type" in help_text):
                 cmd.extend(["--device-type", "rtlsdr"])
         if (not help_text) or ("--net" in help_text):
@@ -2093,8 +2197,8 @@ class LocalDecoderManager:
         low = tail.lower()
         hint = ""
         if any(k in low for k in ("not recognized", "unknown device type", "unsupported sdr")):
-            hint = " — installed readsb lacks RTL-SDR support (install dump1090-fa or wiedehopf readsb)"
-        elif any(k in low for k in ("no supported rtlsdr", "no such device", "rtlsdr_open", "found 0 device")):
+            hint = " — install rtl-sdr (sudo apt install rtl-sdr) for automatic rtl_sdr|readsb pipeline"
+        elif any(k in low for k in ("no supported", "no such device", "rtlsdr_open", "found 0 device", "no supported devices")):
             if shutil.which("aiov2_ctl") and not sdr_hook_enabled:
                 hint = " — enable 'AIO v2 SDR Power Hook' in Web UI -> Data Sources"
             else:
@@ -2107,22 +2211,44 @@ class LocalDecoderManager:
         return f"{name} exited ({rc}){detail}{hint}"
 
     def is_running(self) -> bool:
-        return self._proc is not None and self._proc.poll() is None
+        if self._proc is None or self._proc.poll() is not None:
+            return False
+        if self._sdr_proc is not None and self._sdr_proc.poll() is not None:
+            return False
+        return True
 
     def is_starting(self) -> bool:
         return self.is_running() and (time.time() - self.started_at < 4.0)
 
+    def _terminate_proc(self, proc: Optional[subprocess.Popen]) -> None:
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        except Exception:
+            pass
+
     def check_alive(self, sdr_hook_enabled: bool = True) -> bool:
         if self._proc is None:
             return False
-        rc = self._proc.poll()
-        if rc is None:
+        rc_dec = self._proc.poll()
+        rc_sdr = self._sdr_proc.poll() if self._sdr_proc is not None else None
+        if rc_dec is None and rc_sdr is None:
             return True
-        name = self.active_binary or "readsb"
-        tail = self._read_error_tail()
-        self.last_error = self._format_exit_error(name, rc, tail, sdr_hook_enabled)
-        self._close_log()
+        failed_name = "rtl_sdr" if (rc_sdr is not None and rc_dec is None) else (self.active_binary or "readsb")
+        failed_rc = rc_sdr if (rc_sdr is not None and rc_dec is None) else (rc_dec if rc_dec is not None else 1)
+        self._terminate_proc(self._sdr_proc)
+        self._terminate_proc(self._proc)
+        self._sdr_proc = None
         self._proc = None
+        self._close_log()
+        tail = self._read_error_tail()
+        self.last_error = self._format_exit_error(failed_name, int(failed_rc), tail, sdr_hook_enabled)
         return False
 
     def _close_log(self) -> None:
@@ -2132,6 +2258,81 @@ class LocalDecoderManager:
             except Exception:
                 pass
             self._log_fh = None
+
+    def _prepare_log_and_dir(self) -> None:
+        self._json_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            old_json = Path(self.json_file_path)
+            if old_json.exists():
+                old_json.unlink()
+        except Exception:
+            pass
+        self._close_log()
+        self._log_fh = self._log_path.open("w", encoding="utf-8")
+
+    def _wait_for_startup(
+        self, label: str, beast_port: int, feed_type: str, sdr_hook_enabled: bool
+    ) -> Tuple[bool, str]:
+        deadline = time.time() + 2.4
+        port_ready = False
+        while time.time() < deadline:
+            if not self.check_alive(sdr_hook_enabled=sdr_hook_enabled):
+                return False, self.last_error
+            if not port_ready and self._port_open("127.0.0.1", beast_port):
+                port_ready = True
+                if feed_type == "beast":
+                    break
+            if feed_type == "json" and os.path.exists(self.json_file_path):
+                break
+            time.sleep(0.15)
+        if not self.check_alive(sdr_hook_enabled=sdr_hook_enabled):
+            return False, self.last_error
+        return True, f"Started on-demand {label} (Beast :{beast_port})"
+
+    def _launch_rtl_ifile_pipeline(
+        self,
+        readsb_bin: str,
+        help_text: str,
+        beast_port: int,
+        feed_type: str,
+        sdr_hook_enabled: bool,
+    ) -> Tuple[bool, str]:
+        _, rtl_bin = self._find_binary(("rtl_sdr",))
+        if not rtl_bin:
+            self.last_error = (
+                "Installed readsb lacks native rtlsdr — install rtl-sdr "
+                "(sudo apt install rtl-sdr) for automatic rtl_sdr | readsb pipeline"
+            )
+            return False, self.last_error
+        try:
+            self._prepare_log_and_dir()
+            sdr_cmd = [rtl_bin, "-f", "1090000000", "-s", "2400000", "-"]
+            dec_cmd = self._build_decoder_cmd("readsb", readsb_bin, beast_port, help_text, use_ifile=True)
+            self.active_binary = "rtl_sdr|readsb"
+            self.started_at = time.time()
+            self._sdr_proc = subprocess.Popen(
+                sdr_cmd,
+                stdout=subprocess.PIPE,
+                stderr=self._log_fh,
+                start_new_session=True,
+            )
+            self._proc = subprocess.Popen(
+                dec_cmd,
+                stdin=self._sdr_proc.stdout,
+                stdout=self._log_fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            if self._sdr_proc.stdout is not None:
+                try:
+                    self._sdr_proc.stdout.close()
+                except Exception:
+                    pass
+            return self._wait_for_startup("rtl_sdr | readsb", beast_port, feed_type, sdr_hook_enabled)
+        except Exception as exc:
+            self.stop()
+            self.last_error = f"Failed to launch rtl_sdr|readsb pipeline: {exc}"
+            return False, self.last_error
 
     def ensure_running(
         self,
@@ -2176,21 +2377,18 @@ class LocalDecoderManager:
 
         name, binary = self._find_decoder_binary()
         if not name or not binary:
-            self.last_error = "No readsb/dump1090 binary found — install via: sudo apt install readsb"
+            self.last_error = "No readsb/dump1090 binary found — install via: sudo apt install readsb rtl-sdr"
             return False, self.last_error
 
-        try:
-            self._json_dir.mkdir(parents=True, exist_ok=True)
-            try:
-                old_json = Path(self.json_file_path)
-                if old_json.exists():
-                    old_json.unlink()
-            except Exception:
-                pass
-            self._close_log()
-            self._log_fh = self._log_path.open("w", encoding="utf-8")
+        help_text = self._probe_help(binary)
 
-            cmd = self._build_decoder_cmd(name, binary, beast_port)
+        # Debian 13 / Parrot 7.5 APT readsb is built without native rtlsdr support -> use rtl_sdr | readsb ifile
+        if name == "readsb" and not self._readsb_has_native_rtlsdr(help_text):
+            return self._launch_rtl_ifile_pipeline(binary, help_text, beast_port, feed_type, sdr_hook_enabled)
+
+        try:
+            self._prepare_log_and_dir()
+            cmd = self._build_decoder_cmd(name, binary, beast_port, help_text, use_ifile=False)
             self.active_binary = name
             self.started_at = time.time()
             self._proc = subprocess.Popen(
@@ -2199,51 +2397,24 @@ class LocalDecoderManager:
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
-
-            deadline = time.time() + 2.2
-            port_ready = False
-            while time.time() < deadline:
-                rc = self._proc.poll()
-                if rc is not None:
-                    self._close_log()
-                    self._proc = None
-                    tail = self._read_error_tail()
-                    self.last_error = self._format_exit_error(name, rc, tail, sdr_hook_enabled)
-                    return False, self.last_error
-                if not port_ready and self._port_open("127.0.0.1", beast_port):
-                    port_ready = True
-                    if feed_type == "beast":
-                        break
-                if feed_type == "json" and os.path.exists(self.json_file_path):
-                    break
-                time.sleep(0.15)
-
-            if self._proc is not None and self._proc.poll() is not None:
-                rc = self._proc.poll()
-                self._close_log()
-                self._proc = None
-                tail = self._read_error_tail()
-                self.last_error = self._format_exit_error(name, int(rc or 1), tail, sdr_hook_enabled)
-                return False, self.last_error
-
-            return True, f"Started on-demand {name} (Beast :{beast_port})"
+            ok, msg = self._wait_for_startup(name, beast_port, feed_type, sdr_hook_enabled)
+            if not ok and name == "readsb":
+                low = (self.last_error or "").lower()
+                if any(k in low for k in ("not recognized", "unknown device type", "unsupported sdr")):
+                    return self._launch_rtl_ifile_pipeline(
+                        binary, help_text, beast_port, feed_type, sdr_hook_enabled
+                    )
+            return ok, msg
         except Exception as exc:
-            self._close_log()
+            self.stop()
             self.last_error = f"Failed to launch {name}: {exc}"
             return False, self.last_error
 
     def stop(self) -> None:
-        if self._proc is not None:
-            try:
-                if self._proc.poll() is None:
-                    self._proc.terminate()
-                    try:
-                        self._proc.wait(timeout=2.0)
-                    except subprocess.TimeoutExpired:
-                        self._proc.kill()
-            except Exception:
-                pass
-            self._proc = None
+        self._terminate_proc(self._sdr_proc)
+        self._terminate_proc(self._proc)
+        self._sdr_proc = None
+        self._proc = None
         self._close_log()
         self.last_error = ""
         self.started_at = 0.0
@@ -2879,7 +3050,9 @@ class RadarScopeWidget(QWidget):
         self.aircraft: List[Aircraft] = []
         self.airports: List[Dict[str, Any]] = default_airports()
         self.selected_icao: Optional[str] = None
-        self.range_nm: int = 50
+        self.range_nm: float = 50.0
+        self.custom_rings_enabled: bool = False
+        self.custom_rings: List[float] = [1.0, 2.0, 3.0, 4.0]
         self.theme: Dict[str, str] = THEMES["atc-green"]
         self.language: str = "en"
         self.label_mode: str = "full"
@@ -2953,22 +3126,24 @@ class RadarScopeWidget(QWidget):
             return
         if not hasattr(self, "_tile_raw_cache"):
             self._tile_raw_cache = {}
-        zoom_map = {10: 10, 25: 9, 50: 8, 100: 7, 200: 6}
-        z = zoom_map.get(self.range_nm, 8)
-        n = float(1 << z)
+        earth_circ_nm = 21600.0
         lat_rad = math.radians(max(-85.0, min(85.0, self.center_lat)))
+        # Continuous zoom calculation: crisp tiles from 1-4 km airport view (z=13..15) out to 200 NM (z=6..7)
+        ideal_nm_per_tile = max(0.04, float(self.range_nm) / 2.2)
+        z = int(round(math.log2(max(1.0, (earth_circ_nm * math.cos(lat_rad)) / ideal_nm_per_tile))))
+        z = max(5, min(15, z))
+        n = float(1 << z)
         c_tx = ((self.center_lon + 180.0) / 360.0) * n
         c_ty = (1.0 - math.asinh(math.tan(lat_rad)) / math.pi) / 2.0 * n
 
         # NM per tile at center latitude
-        earth_circ_nm = 21600.0
-        nm_per_tile = max(0.01, (earth_circ_nm * math.cos(lat_rad)) / n)
+        nm_per_tile = max(0.005, (earth_circ_nm * math.cos(lat_rad)) / n)
         px_per_nm = radius / float(self.range_nm)
         tile_px = nm_per_tile * px_per_nm
         if tile_px < 12.0:
             return
         tiles_span = int(math.ceil(radius / tile_px)) + 1
-        tiles_span = min(4, tiles_span)
+        tiles_span = min(5, tiles_span)
 
         base_x = int(math.floor(c_tx))
         base_y = int(math.floor(c_ty))
@@ -3104,11 +3279,28 @@ class RadarScopeWidget(QWidget):
                         path.lineTo(x, y)
                 painter.drawPath(path)
 
-        for frac in (0.25, 0.50, 0.75, 1.0):
+        unit_suf = "km" if self.units == "metric" else "NM"
+        if self.custom_rings_enabled:
+            rings_vals = sanitize_custom_rings(self.custom_rings)
+            outer_val = rings_vals[3]
+            ring_specs = [(v / outer_val, format_distance_short(v, unit_suf)) for v in rings_vals]
+        else:
+            ring_specs = [
+                (
+                    frac,
+                    format_distance_short(
+                        self.range_nm * frac * (NM_TO_KM if self.units == "metric" else 1.0),
+                        unit_suf,
+                    ),
+                )
+                for frac in (0.25, 0.50, 0.75, 1.0)
+            ]
+
+        for frac, _ in ring_specs:
             r = radius * frac
             pen = QPen(
-                QColor(t["ring_major"] if frac == 1.0 else t["ring"]),
-                1.4 if frac == 1.0 else 1.0,
+                QColor(t["ring_major"] if frac >= 0.999 else t["ring"]),
+                1.4 if frac >= 0.999 else 1.0,
             )
             painter.setPen(pen)
             painter.drawEllipse(QPointF(cx, cy), r, r)
@@ -3157,14 +3349,8 @@ class RadarScopeWidget(QWidget):
         ring_font = QFont("Monospace", hud_pt)
         painter.setFont(ring_font)
         painter.setPen(QColor(t["text_muted"]))
-        for frac in (0.25, 0.50, 0.75, 1.0):
+        for frac, lbl in ring_specs:
             r = radius * frac
-            val = self.range_nm * frac * (NM_TO_KM if self.units == "metric" else 1.0)
-            lbl = (
-                f"{int(round(val))}km"
-                if self.units == "metric"
-                else (f"{int(val)}NM" if val.is_integer() else f"{val:.1f}NM")
-            )
             painter.drawText(QPointF(cx + 5, cy - r + 13 + pt), lbl)
 
         painter.setPen(QPen(QColor(t["accent"]), 1.5))
@@ -3316,9 +3502,9 @@ class RadarScopeWidget(QWidget):
             painter.drawText(24, int(y), label)
 
         rng_txt = (
-            f"{int(round(self.range_nm * NM_TO_KM))} km"
+            format_distance_short(self.range_nm * NM_TO_KM, " km")
             if self.units == "metric"
-            else f"{self.range_nm} NM"
+            else format_distance_short(self.range_nm, " NM")
         )
         painter.setFont(QFont("Monospace", hud_pt + 2, QFont.Weight.Bold))
         painter.setPen(QColor(t["accent"]))
@@ -3353,7 +3539,7 @@ class RadarScopeWidget(QWidget):
 
 
 class AircraftDetailsDialog(QDialog):
-    """Popup window showing live Planespotters.net photo & hexdb metadata, with top-left X close button."""
+    """Popup window showing live Planespotters.net photo & hexdb metadata."""
 
     details_loaded = pyqtSignal(dict)
 
@@ -3379,18 +3565,9 @@ class AircraftDetailsDialog(QDialog):
         root.setContentsMargins(12, 10, 12, 12)
         root.setSpacing(10)
 
-        # Header with explicit 'X' close button in the TOP-LEFT corner
+        # Header (native window manager close button & Esc close the popup)
         hdr = QHBoxLayout()
         hdr.setSpacing(10)
-        self.btn_close_x = QPushButton("X")
-        self.btn_close_x.setFixedSize(32, 32)
-        self.btn_close_x.setToolTip("Close (Esc)")
-        self.btn_close_x.setStyleSheet(
-            f"background-color:{theme['bg_panel_alt']};color:{theme['alert']};"
-            f"border:1px solid {theme['alert']};font-weight:700;font-size:12pt;"
-        )
-        self.btn_close_x.clicked.connect(self.close)
-
         title_lbl = QLabel(
             f"<b style='font-size:13pt;color:{theme['accent']}'>{ac.callsign or ac.icao}</b>  "
             f"<span style='color:{theme['text_secondary']}'>HEX {ac.icao}</span>"
@@ -3400,7 +3577,6 @@ class AircraftDetailsDialog(QDialog):
             lambda: open_url_in_browser(f"https://www.planespotters.net/hex/{ac.icao.lower()}")
         )
 
-        hdr.addWidget(self.btn_close_x)
         hdr.addWidget(title_lbl, stretch=1)
         hdr.addWidget(self.btn_open_ps)
         root.addLayout(hdr)
@@ -3530,11 +3706,15 @@ class ConfigDialog(QDialog):
         root = QVBoxLayout(self)
         tabs = QTabWidget()
 
-        # Tab 1: Station, Units, Font Size, Weather & OSM Map Underlay
+        # Tab 1: Station, Units, Font Size, Weather, OSM Map Underlay & Custom Radar Rings
+        tab_station_scroll = QScrollArea()
+        tab_station_scroll.setWidgetResizable(True)
+        tab_station_scroll.setFrameShape(QFrame.Shape.NoFrame)
         tab_station = QWidget()
         g1 = QGridLayout(tab_station)
         g1.setHorizontalSpacing(14)
         g1.setVerticalSpacing(8)
+        g1.setContentsMargins(6, 6, 8, 8)
 
         self.lang_combo = QComboBox()
         self.lang_combo.addItem("English (Default)", "en")
@@ -3641,8 +3821,49 @@ class ConfigDialog(QDialog):
         g1.addLayout(op_row, 8, 1, 1, 3)
         g1.addWidget(QLabel("Offline Tile Dir:"), 9, 0)
         g1.addWidget(self.map_tile_dir_edit, 9, 1, 1, 3)
-        g1.setRowStretch(10, 1)
-        tabs.addTab(tab_station, "General & Map")
+
+        # Custom Radar Rings (Radius R1–R4)
+        self.custom_rings_chk = QCheckBox("Custom Radar Rings (Radius R1–R4)")
+        self.custom_rings_chk.setChecked(bool(cfg.get("custom_rings_enabled", False)))
+        btn_rings_1234 = QPushButton("Preset 1-2-3-4")
+        btn_rings_1234.setToolTip("Set rings 1..4 to 1, 2, 3, 4 (km/NM)")
+
+        rings_row = QHBoxLayout()
+        rings_row.setSpacing(8)
+        init_rings = sanitize_custom_rings(cfg.get("custom_rings"))
+        unit_suf_init = " km" if cfg.get("units") == "metric" else " NM"
+        self.ring_spins: List[QDoubleSpinBox] = []
+        for idx_r in range(4):
+            rings_row.addWidget(QLabel(f"R{idx_r + 1}:"))
+            sp = QDoubleSpinBox()
+            sp.setRange(0.2, 400.0)
+            sp.setDecimals(1)
+            sp.setSingleStep(0.5)
+            sp.setValue(float(init_rings[idx_r]))
+            sp.setSuffix(unit_suf_init)
+            self.ring_spins.append(sp)
+            rings_row.addWidget(sp, stretch=1)
+
+        def _apply_preset_1234() -> None:
+            for i_s, sp_w in enumerate(self.ring_spins):
+                sp_w.setValue(float(i_s + 1))
+            self.custom_rings_chk.setChecked(True)
+
+        def _sync_ring_unit_suffix() -> None:
+            suf = " km" if self.units_combo.currentData() == "metric" else " NM"
+            for sp_w in self.ring_spins:
+                sp_w.setSuffix(suf)
+
+        btn_rings_1234.clicked.connect(_apply_preset_1234)
+        self.units_combo.currentIndexChanged.connect(lambda _i: _sync_ring_unit_suffix())
+
+        g1.addWidget(self.custom_rings_chk, 10, 0, 1, 3)
+        g1.addWidget(btn_rings_1234, 10, 3)
+        g1.addWidget(QLabel("Ring Radii:"), 11, 0)
+        g1.addLayout(rings_row, 11, 1, 1, 3)
+        g1.setRowStretch(12, 1)
+        tab_station_scroll.setWidget(tab_station)
+        tabs.addTab(tab_station_scroll, "General & Map")
 
         # Tab 2: Custom Airports & Runways (with City / ICAO Search)
         tab_apts = QWidget()
@@ -3712,9 +3933,14 @@ class ConfigDialog(QDialog):
         v2.addLayout(apt_btns)
         tabs.addTab(tab_apts, "Airports & Runways")
 
-        # Tab 3: Data Sources, AIO v2 Hardware & Local Web UI
+        # Tab 3: Data Sources, AIO v2 Hardware & Local Web UI (scrollable for max font size)
+        tab_feeds_scroll = QScrollArea()
+        tab_feeds_scroll.setWidgetResizable(True)
+        tab_feeds_scroll.setFrameShape(QFrame.Shape.NoFrame)
         tab_feeds = QWidget()
         f3 = QFormLayout(tab_feeds)
+        f3.setVerticalSpacing(6)
+        f3.setContentsMargins(6, 6, 8, 8)
 
         self.online_src_combo = QComboBox()
         self.online_src_combo.addItem("Airplanes.live (Primary point API)", "airplanes.live")
@@ -3772,15 +3998,19 @@ class ConfigDialog(QDialog):
         f3.addRow("Web UI Bind:", self.web_host_combo)
         f3.addRow("Web UI Port:", self.web_port_spin)
 
+        lbl_wstat_key = QLabel("Web UI Status:")
+        lbl_wstat_key.setContentsMargins(0, 4, 0, 0)
         status_row = QHBoxLayout()
+        status_row.setContentsMargins(0, 4, 0, 0)
         lbl_wstat = QLabel(web_ui_status or "—")
         lbl_wstat.setWordWrap(True)
         btn_open_web = QPushButton("Open in Firefox")
         btn_open_web.clicked.connect(lambda: open_url_in_browser(self._web_ui_url))
         status_row.addWidget(lbl_wstat, stretch=1)
         status_row.addWidget(btn_open_web)
-        f3.addRow("Web UI Status:", status_row)
-        tabs.addTab(tab_feeds, "Data Sources & Hardware")
+        f3.addRow(lbl_wstat_key, status_row)
+        tab_feeds_scroll.setWidget(tab_feeds)
+        tabs.addTab(tab_feeds_scroll, "Data Sources & Hardware")
 
         root.addWidget(tabs)
         buttons = QDialogButtonBox(
@@ -3944,6 +4174,8 @@ class ConfigDialog(QDialog):
         out["map_opacity"] = int(self.map_opacity_slider.value())
         out["map_style"] = str(self.map_style_combo.currentData() or "dark-atc")
         out["map_tile_dir"] = self.map_tile_dir_edit.text().strip() or str(DEFAULT_TILE_DIR)
+        out["custom_rings_enabled"] = self.custom_rings_chk.isChecked()
+        out["custom_rings"] = sanitize_custom_rings([sp.value() for sp in self.ring_spins])
         out["web_ui_enabled"] = self.web_chk.isChecked()
         out["web_ui_host"] = str(self.web_host_combo.currentData() or "127.0.0.1")
         out["web_ui_port"] = self.web_port_spin.value()
@@ -4312,7 +4544,9 @@ class MainWindow(QMainWindow):
 
     def _sync_scope_settings(self) -> None:
         self.tile_provider.set_tile_dir(str(self.cfg.get("map_tile_dir", DEFAULT_TILE_DIR)))
-        self.scope.range_nm = int(self.cfg["range_nm"])
+        self.scope.range_nm = effective_range_nm(self.cfg)
+        self.scope.custom_rings_enabled = bool(self.cfg.get("custom_rings_enabled", False))
+        self.scope.custom_rings = sanitize_custom_rings(self.cfg.get("custom_rings"))
         self.scope.language = str(self.cfg.get("language", "en"))
         self.scope.label_mode = str(self.cfg["label_mode"])
         self.scope.units = str(self.cfg["units"])
@@ -4480,7 +4714,7 @@ class MainWindow(QMainWindow):
     def _poll_worker(self, mode: str) -> None:
         c_lat = float(self.cfg["center_lat"])
         c_lon = float(self.cfg["center_lon"])
-        rng = min(250, max(25, int(self.cfg["range_nm"])))
+        rng = min(250, max(25, int(round(effective_range_nm(self.cfg)))))
         now = time.time()
 
         if mode == "online":
@@ -4626,11 +4860,11 @@ class MainWindow(QMainWindow):
         mode_map = {"online": s["mode_online"], "local": s["mode_local"], "demo": s["mode_demo"]}
         mode_short = {"online": "ONL", "local": "LOC", "demo": "DMO"}[self.cfg["mode"]]
         theme_short = {"atc-green": "GRN", "amber": "AMB", "night-dark": "NGT"}.get(self.cfg["theme"], "GRN")
-        rng = self.cfg["range_nm"]
+        rng = effective_range_nm(self.cfg)
         rng_s = (
-            f"{int(round(rng * NM_TO_KM))} km"
+            format_distance_short(rng * NM_TO_KM, " km")
             if self.cfg["units"] == "metric"
-            else f"{rng} NM"
+            else format_distance_short(rng, " NM")
         )
         self.lbl_status_left.setText(
             f"<b style='color:{t['accent']}'>{mode_map[self.cfg['mode']]}</b> · {rng_s} · {len(self.aircraft_visible)}/{len(self.aircraft_all)}"
@@ -4688,7 +4922,7 @@ class MainWindow(QMainWindow):
         self.lbl_keys.setText(s["keys"])
 
     def _refresh_views(self) -> None:
-        rng = float(self.cfg["range_nm"])
+        rng = effective_range_nm(self.cfg)
         vis = [ac for ac in self.aircraft_all if ac.distance_nm <= rng * 1.02]
         key_fn = {
             "distance": lambda a: a.distance_nm,
@@ -4842,9 +5076,20 @@ class MainWindow(QMainWindow):
         self._refresh_views()
 
     def _step_range(self, delta: int) -> None:
-        idx = RANGE_STEPS.index(self.cfg["range_nm"]) if self.cfg["range_nm"] in RANGE_STEPS else 2
-        nxt = max(0, min(len(RANGE_STEPS) - 1, idx + delta))
-        self.cfg["range_nm"] = RANGE_STEPS[nxt]
+        if bool(self.cfg.get("custom_rings_enabled", False)):
+            cur = effective_range_nm(self.cfg)
+            self.cfg["custom_rings_enabled"] = False
+            if delta > 0:
+                higher = [s for s in RANGE_STEPS if s > cur + 0.05]
+                self.cfg["range_nm"] = higher[0] if higher else RANGE_STEPS[-1]
+            else:
+                lower = [s for s in RANGE_STEPS if s < cur - 0.05]
+                self.cfg["range_nm"] = lower[-1] if lower else RANGE_STEPS[0]
+        else:
+            cur = match_range_step(self.cfg.get("range_nm", 50.0), 50.0)
+            idx = RANGE_STEPS.index(cur) if cur in RANGE_STEPS else 3
+            nxt = max(0, min(len(RANGE_STEPS) - 1, idx + delta))
+            self.cfg["range_nm"] = RANGE_STEPS[nxt]
         save_config(self.cfg)
         self._sync_scope_settings()
         self._refresh_views()
