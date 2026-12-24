@@ -2021,8 +2021,13 @@ class LocalDecoderManager:
 
     def __init__(self) -> None:
         self._proc: Optional[subprocess.Popen] = None
+        self._log_fh: Optional[Any] = None
         self._json_dir = Path("/tmp/uconsole-adsb-radar-json")
+        self._log_path = self._json_dir / "decoder.log"
         self.json_file_path = str(self._json_dir / "aircraft.json")
+        self.last_error: str = ""
+        self.active_binary: str = ""
+        self.started_at: float = 0.0
 
     def _port_open(self, host: str, port: int) -> bool:
         try:
@@ -2031,56 +2036,187 @@ class LocalDecoderManager:
         except OSError:
             return False
 
-    def ensure_running(
-        self, beast_host: str, beast_port: int, json_url: str, feed_type: str
-    ) -> Tuple[bool, str]:
-        if self._proc and self._proc.poll() is None:
-            return True, ""
-        if beast_host in ("127.0.0.1", "localhost", "::1") and self._port_open("127.0.0.1", beast_port):
-            return True, ""
-        if feed_type == "json" and json_url.startswith("http://127.0.0.1"):
-            try:
-                p = urllib.parse.urlparse(json_url)
-                if self._port_open("127.0.0.1", p.port or 80):
-                    return True, ""
-            except Exception:
-                pass
-
+    def _find_decoder_binary(self) -> Tuple[Optional[str], Optional[str]]:
         for name in ("readsb", "dump1090-fa", "dump1090-mutability", "dump1090"):
             binary = shutil.which(name)
             if not binary:
-                continue
+                for directory in ("/usr/bin", "/usr/sbin", "/usr/local/bin"):
+                    cand = os.path.join(directory, name)
+                    if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                        binary = cand
+                        break
+            if binary:
+                return name, binary
+        return None, None
+
+    def _read_error_tail(self) -> str:
+        try:
+            if self._log_path.exists():
+                raw = self._log_path.read_text(encoding="utf-8", errors="replace")
+                lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+                if lines:
+                    return " | ".join(lines[-2:])[:220]
+        except Exception:
+            pass
+        return ""
+
+    def _format_exit_error(self, name: str, rc: int, tail: str, sdr_hook_enabled: bool) -> str:
+        low = tail.lower()
+        hint = ""
+        if any(k in low for k in ("no supported rtlsdr", "no such device", "rtlsdr_open", "found 0 device")):
+            if shutil.which("aiov2_ctl") and not sdr_hook_enabled:
+                hint = " — enable 'AIO v2 SDR Power Hook' in Web UI -> Data Sources"
+            else:
+                hint = " — check RTL-SDR power rail (aiov2_ctl SDR on) & USB connection"
+        elif any(k in low for k in ("usb_claim_interface", "resource busy", "busy", "error -6", "could not open")):
+            hint = " — RTL-SDR busy (stop background service: sudo systemctl disable --now readsb)"
+        elif any(k in low for k in ("permission", "access denied", "error -3")):
+            hint = " — USB permission denied (check /etc/udev/rules.d/20-rtlsdr.rules)"
+        detail = f": {tail}" if tail else ""
+        return f"{name} exited ({rc}){detail}{hint}"
+
+    def is_running(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def is_starting(self) -> bool:
+        return self.is_running() and (time.time() - self.started_at < 4.0)
+
+    def check_alive(self, sdr_hook_enabled: bool = True) -> bool:
+        if self._proc is None:
+            return False
+        rc = self._proc.poll()
+        if rc is None:
+            return True
+        name = self.active_binary or "readsb"
+        tail = self._read_error_tail()
+        self.last_error = self._format_exit_error(name, rc, tail, sdr_hook_enabled)
+        self._close_log()
+        self._proc = None
+        return False
+
+    def _close_log(self) -> None:
+        if self._log_fh is not None:
             try:
-                self._json_dir.mkdir(parents=True, exist_ok=True)
-                if name == "readsb":
-                    cmd = [
-                        binary,
-                        "--device-type", "rtlsdr",
-                        "--gain", "auto",
-                        "--net",
-                        "--net-bo-port", str(beast_port),
-                        "--write-json", str(self._json_dir),
-                        "--quiet",
-                    ]
-                else:
-                    cmd = [
-                        binary,
-                        "--net",
-                        "--net-bo-port", str(beast_port),
-                        "--write-json", str(self._json_dir),
-                        "--quiet",
-                    ]
-                self._proc = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
+                self._log_fh.close()
+            except Exception:
+                pass
+            self._log_fh = None
+
+    def ensure_running(
+        self,
+        beast_host: str,
+        beast_port: int,
+        json_url: str,
+        feed_type: str,
+        sdr_hook_enabled: bool = True,
+    ) -> Tuple[bool, str]:
+        self.last_error = ""
+        if self.check_alive(sdr_hook_enabled=sdr_hook_enabled):
+            return True, ""
+
+        is_local_beast = beast_host in ("127.0.0.1", "localhost", "::1")
+        beast_already_open = is_local_beast and self._port_open("127.0.0.1", beast_port)
+        if feed_type == "beast" and beast_already_open:
+            return True, f"Using active local Beast feed (:{beast_port})"
+
+        if feed_type == "json":
+            if json_url.startswith(("http://127.0.0.1", "http://localhost")):
+                try:
+                    p = urllib.parse.urlparse(json_url)
+                    if self._port_open("127.0.0.1", p.port or 80):
+                        return True, ""
+                except Exception:
+                    pass
+            if any(
+                os.path.exists(p)
+                for p in (
+                    "/run/readsb/aircraft.json",
+                    "/run/dump1090-fa/aircraft.json",
+                    "/run/dump1090-mutability/aircraft.json",
                 )
-                time.sleep(0.8)
-                return True, f"Started on-demand {name} (Beast :{beast_port})"
-            except Exception as exc:
-                return False, f"Failed to launch {name}: {exc}"
-        return False, ""
+            ):
+                return True, ""
+            if beast_already_open:
+                self.last_error = (
+                    f"Beast TCP :{beast_port} is already active (JSON :8080 unavailable) "
+                    "— switch Local Feed Protocol to Mode-S Beast TCP in Web UI -> Data Sources"
+                )
+                return False, self.last_error
+
+        name, binary = self._find_decoder_binary()
+        if not name or not binary:
+            self.last_error = "No readsb/dump1090 binary found — install via: sudo apt install readsb"
+            return False, self.last_error
+
+        try:
+            self._json_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                old_json = Path(self.json_file_path)
+                if old_json.exists():
+                    old_json.unlink()
+            except Exception:
+                pass
+            self._close_log()
+            self._log_fh = self._log_path.open("w", encoding="utf-8")
+
+            if name == "readsb":
+                cmd = [
+                    binary,
+                    "--device-type", "rtlsdr",
+                    "--net",
+                    "--net-bo-port", str(beast_port),
+                    "--write-json", str(self._json_dir),
+                    "--write-json-every", "1",
+                    "--quiet",
+                ]
+            else:
+                cmd = [
+                    binary,
+                    "--net",
+                    "--net-bo-port", str(beast_port),
+                    "--write-json", str(self._json_dir),
+                    "--quiet",
+                ]
+            self.active_binary = name
+            self.started_at = time.time()
+            self._proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=self._log_fh,
+                start_new_session=True,
+            )
+
+            deadline = time.time() + 2.2
+            port_ready = False
+            while time.time() < deadline:
+                rc = self._proc.poll()
+                if rc is not None:
+                    self._close_log()
+                    self._proc = None
+                    tail = self._read_error_tail()
+                    self.last_error = self._format_exit_error(name, rc, tail, sdr_hook_enabled)
+                    return False, self.last_error
+                if not port_ready and self._port_open("127.0.0.1", beast_port):
+                    port_ready = True
+                    if feed_type == "beast":
+                        break
+                if feed_type == "json" and os.path.exists(self.json_file_path):
+                    break
+                time.sleep(0.15)
+
+            if self._proc is not None and self._proc.poll() is not None:
+                rc = self._proc.poll()
+                self._close_log()
+                self._proc = None
+                tail = self._read_error_tail()
+                self.last_error = self._format_exit_error(name, int(rc or 1), tail, sdr_hook_enabled)
+                return False, self.last_error
+
+            return True, f"Started on-demand {name} (Beast :{beast_port})"
+        except Exception as exc:
+            self._close_log()
+            self.last_error = f"Failed to launch {name}: {exc}"
+            return False, self.last_error
 
     def stop(self) -> None:
         if self._proc is not None:
@@ -2094,6 +2230,9 @@ class LocalDecoderManager:
             except Exception:
                 pass
             self._proc = None
+        self._close_log()
+        self.last_error = ""
+        self.started_at = 0.0
 
 
 
@@ -2149,6 +2288,7 @@ class BeastTcpReader:
         self._port = 30005
         self._ref_lat = 50.0379
         self._ref_lon = 8.5622
+        self.connected = False
         self.status = "Beast disconnected"
 
     def start(self, host: str, port: int, ref_lat: float, ref_lon: float) -> None:
@@ -2157,6 +2297,7 @@ class BeastTcpReader:
         self._port = port
         self._ref_lat = ref_lat
         self._ref_lon = ref_lon
+        self.connected = False
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -2167,6 +2308,7 @@ class BeastTcpReader:
 
     def stop(self) -> None:
         self._stop.set()
+        self.connected = False
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=1.5)
         self._thread = None
@@ -2183,9 +2325,11 @@ class BeastTcpReader:
         while not self._stop.is_set():
             sock: Optional[socket.socket] = None
             try:
+                self.connected = False
                 self.status = f"Connecting Beast {self._host}:{self._port}..."
                 sock = socket.create_connection((self._host, self._port), timeout=4.0)
                 sock.settimeout(2.0)
+                self.connected = True
                 self.status = f"Beast active ({self._host}:{self._port})"
                 buf = bytearray()
                 while not self._stop.is_set():
@@ -2198,9 +2342,11 @@ class BeastTcpReader:
                     except socket.timeout:
                         continue
             except Exception as exc:
+                self.connected = False
                 self.status = f"Beast offline ({self._host}:{self._port}): {exc}"
                 time.sleep(2.5)
             finally:
+                self.connected = False
                 if sock:
                     try:
                         sock.close()
@@ -4174,7 +4320,8 @@ class MainWindow(QMainWindow):
     def _apply_mode_hooks(self) -> None:
         mode = self.cfg["mode"]
         if mode == "local":
-            on, msg = self.aio.set_sdr(True, bool(self.cfg["aiov2_sdr_control"]))
+            allow_sdr_hook = bool(self.cfg["aiov2_sdr_control"])
+            on, msg = self.aio.set_sdr(True, allow_sdr_hook)
             self.sdr_rail_on = on
             notices = [msg] if msg else []
             if bool(self.cfg.get("local_auto_launch_decoder", True)):
@@ -4183,6 +4330,7 @@ class MainWindow(QMainWindow):
                     beast_port=int(self.cfg.get("local_beast_port", 30005)),
                     json_url=str(self.cfg.get("local_json_url", "")),
                     feed_type=str(self.cfg.get("local_feed_type", "beast")),
+                    sdr_hook_enabled=allow_sdr_hook,
                 )
                 if dec_msg:
                     notices.append(dec_msg)
@@ -4297,8 +4445,15 @@ class MainWindow(QMainWindow):
             items = self.demo.step(self.cfg["center_lat"], self.cfg["center_lon"], 1.0)
             self._on_data_ready(items, "")
         elif mode == "local" and self.cfg["local_feed_type"] == "beast":
+            self.decoder_mgr.check_alive(sdr_hook_enabled=bool(self.cfg.get("aiov2_sdr_control", True)))
             items = self.beast.snapshot()
-            self._on_data_ready(items, self.beast.status if not items else "")
+            if items:
+                notice = ""
+            elif not self.beast.connected and self.decoder_mgr.last_error:
+                notice = self.decoder_mgr.last_error
+            else:
+                notice = self.beast.status
+            self._on_data_ready(items, notice)
 
     def _poll_data(self) -> None:
         mode = self.cfg["mode"]
@@ -4336,6 +4491,8 @@ class MainWindow(QMainWindow):
             return
 
         if mode == "local":
+            allow_sdr_hook = bool(self.cfg.get("aiov2_sdr_control", True))
+            self.decoder_mgr.check_alive(sdr_hook_enabled=allow_sdr_hook)
             target = str(self.cfg["local_json_url"]).strip()
             candidates: List[str] = [target] if target else []
             for fallback_path in (
@@ -4346,7 +4503,6 @@ class MainWindow(QMainWindow):
             ):
                 if fallback_path and fallback_path not in candidates and os.path.exists(fallback_path):
                     candidates.append(fallback_path)
-            last_exc: Optional[Exception] = None
             for cand in candidates:
                 try:
                     if cand.startswith(("http://", "https://")):
@@ -4358,11 +4514,33 @@ class MainWindow(QMainWindow):
                     parsed = self._parse_adsb_list(raw_list, c_lat, c_lon, "LOCAL-SDR", now)
                     self.signals.data_ready.emit(parsed, "")
                     return
-                except Exception as exc:
-                    last_exc = exc
+                except Exception:
+                    pass
+
+            if self.decoder_mgr.is_starting():
+                self.signals.error_occurred.emit(
+                    "Starting local SDR decoder (waiting for aircraft.json)..."
+                )
+                return
+            if self.decoder_mgr.last_error:
+                self.signals.error_occurred.emit(f"Local SDR error: {self.decoder_mgr.last_error}")
+                return
+            beast_port = int(self.cfg.get("local_beast_port", 30005))
+            if self.decoder_mgr._port_open("127.0.0.1", beast_port):
+                self.signals.error_occurred.emit(
+                    f"Local JSON ({target}) unavailable, but Beast TCP :{beast_port} is active — "
+                    "switch Local Feed Protocol to Mode-S Beast TCP in Web UI -> Data Sources."
+                )
+                return
+            if shutil.which("aiov2_ctl") and not allow_sdr_hook:
+                self.signals.error_occurred.emit(
+                    f"Local feed unreachable ({target}) — AIO v2 SDR Power Hook is OFF; "
+                    "enable it & switch to Mode-S Beast TCP in Web UI -> Data Sources."
+                )
+                return
             hint = (
-                "No local readsb/dump1090 running — install readsb (sudo apt install readsb) "
-                "or switch Local Feed to Beast :30005, or press [M] for Online/Demo."
+                "Switch Local Feed Protocol to Mode-S Beast TCP (:30005) & enable AIO v2 SDR Hook "
+                "in Web UI -> Data Sources, or press [M] for Online/Demo."
             )
             self.signals.error_occurred.emit(f"Local feed unreachable ({target}): {hint}")
 
