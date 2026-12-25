@@ -86,10 +86,13 @@ from PyQt6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
+    QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -112,7 +115,7 @@ RANGE_STEPS = [AIRPORT_RANGE_NM, 10.0, 25.0, 50.0, 100.0, 200.0]
 LABEL_MODES = ["full", "callsign", "trails", "minimal"]
 DATA_MODES = ["online", "local", "demo"]
 ONLINE_SOURCES = ["airplanes.live", "adsb.lol", "adsb.fi"]
-MAP_STYLES = ["dark-atc", "osm"]
+MAP_STYLES = ["dark-atc", "osm", "no-tint"]
 LOCATION_SOURCES = ["manual", "gps", "airport", "place"]
 FONT_OFFSETS = [0, 1, 2, 3, 4]
 
@@ -320,7 +323,7 @@ UI_STRINGS: Dict[str, Dict[str, Any]] = {
         "det_loading": "Loading photo & aircraft details from Planespotters.net...",
         "det_no_photo": "No Planespotters.net photo available for this ICAO hex (or offline).",
         "det_open_ps": "Open Planespotters.net",
-        "keys": "± Rng · ↑↓ Sel · S Sort · M Mode · T Theme · L Lbl · U Unit · B Map · W WX · G GPS · C Cfg · F · Q",
+        "keys": "± Rng · ↑↓ Sel · S Sort · M Mode · T Theme · L Lbl · U Unit\nB Map · W WX · Enter Details · C Cfg · F Full",
         "gps_query": "Querying uConsole AIO v2 GPS (gpsd / UART NMEA)...",
         "cfg_title": "Station, Map, Airports & Receiver Settings",
         "wx_loading": "Fetching airport METAR...",
@@ -351,7 +354,7 @@ UI_STRINGS: Dict[str, Dict[str, Any]] = {
         "det_loading": "Lade Foto & Flugzeugdaten von Planespotters.net...",
         "det_no_photo": "Kein Planespotters.net-Foto für diesen ICAO-Hex verfügbar (oder offline).",
         "det_open_ps": "Auf Planespotters.net öffnen",
-        "keys": "± Rng · ↑↓ Wahl · S Sort · M Mod · T Theme · L Lbl · U Einh · B Karte · W WX · G GPS · C Cfg · F · Q",
+        "keys": "± Rng · ↑↓ Wahl · S Sort · M Mod · T Theme · L Lbl · U Unit\nB Karte · W WX · Enter Details · C Cfg · F Full",
         "gps_query": "Frage uConsole AIO v2 GPS (gpsd / UART NMEA) ab...",
         "cfg_title": "Standort, Karte, Flughäfen & Empfänger",
         "wx_loading": "Lade Flughafen-METAR...",
@@ -1230,7 +1233,7 @@ WEB_UI_HTML = r"""<!doctype html>
           <div><label>Measurement Units</label><select id="units"><option value="aviation">Aviation (ft / kt / NM)</option><option value="metric">Metric (m / km/h / km)</option></select></div>
           <div><label>UI Font Size (5&quot; uConsole)</label><select id="font_size_offset"><option value="0">Compact (0 pt)</option><option value="1">Small (+1 pt)</option><option value="2">Medium (+2 pt)</option><option value="3">Large (+3 pt · uConsole)</option><option value="4">Extra Large (+4 pt)</option></select></div>
           <div><label>Online Poll Interval (sec)</label><input id="poll_interval_sec" type="number" min="5" max="30"/></div>
-          <div><label>Station Label</label><input id="center_label" type="text" maxlength="12"/></div>
+          <div><label>Station Label</label><input id="center_label" type="text" maxlength="16"/></div>
           <div><label>Weather ICAO (empty = auto)</label><input id="weather_icao" type="text" maxlength="4" placeholder="Auto (nearest / center)"/></div>
         </div>
         <div class="checks">
@@ -1259,6 +1262,7 @@ WEB_UI_HTML = r"""<!doctype html>
             <select id="map_style">
               <option value="dark-atc">Dark ATC Tint (recommended)</option>
               <option value="osm">Original OpenStreetMap</option>
+              <option value="no-tint">No Tint (pure OSM, no color overlay)</option>
             </select>
           </div>
           <div>
@@ -1276,10 +1280,10 @@ WEB_UI_HTML = r"""<!doctype html>
           <button type="button" class="btn-sec" style="padding:5px 10px;font-size:12px;" onclick="presetRings1234()">Preset 1 / 2 / 3 / 4</button>
         </div>
         <div class="grid" style="grid-template-columns:repeat(4, minmax(110px, 1fr));">
-          <div><label>Ring 1 (inner)</label><input id="ring_1" type="number" step="0.5" min="0.2" max="400"/></div>
-          <div><label>Ring 2</label><input id="ring_2" type="number" step="0.5" min="0.2" max="400"/></div>
-          <div><label>Ring 3</label><input id="ring_3" type="number" step="0.5" min="0.2" max="400"/></div>
-          <div><label>Ring 4 (outer)</label><input id="ring_4" type="number" step="0.5" min="0.2" max="400"/></div>
+          <div><label>Ring 1 (inner)</label><input id="ring_1" type="number" step="any" min="0.1" max="400"/></div>
+          <div><label>Ring 2</label><input id="ring_2" type="number" step="any" min="0.1" max="400"/></div>
+          <div><label>Ring 3</label><input id="ring_3" type="number" step="any" min="0.1" max="400"/></div>
+          <div><label>Ring 4 (outer)</label><input id="ring_4" type="number" step="any" min="0.1" max="400"/></div>
         </div>
         <div class="hint">Ring values define the distance from radar center (radius). Ring 4 sets the outer scope edge. Pressing <code>+</code>/<code>-</code> on the radar returns to standard zoom steps (including the 1/2/3/4 km airport zoom).</div>
       </div>
@@ -1660,7 +1664,7 @@ async function queryUconsoleGps() {
     const data = await res.json();
     msg.textContent = data.message || '';
     if (data.ok && Number.isFinite(data.lat) && Number.isFinite(data.lon)) {
-      document.getElementById('center_label').value = 'GPS';
+      document.getElementById('center_label').value = 'GPS Position';
       setCoords(data.lat, data.lon);
     }
   } catch (e) {
@@ -2972,7 +2976,7 @@ def fetch_airport_metar(icao: str) -> Optional[Dict[str, Any]]:
 def query_gpsd_once(
     host: str = "127.0.0.1", port: int = 2947, timeout: float = 3.0
 ) -> Tuple[Optional[Tuple[float, float]], str]:
-    """Queries a single 2D/3D fix from gpsd (localhost:2947)."""
+    """Queries a single 2D/3D fix from gpsd (localhost:2947) with mode & satellite diagnostics."""
     sock: Optional[socket.socket] = None
     try:
         sock = socket.create_connection((host, port), timeout=timeout)
@@ -2980,6 +2984,9 @@ def query_gpsd_once(
         sock.sendall(b'?WATCH={"enable":true,"json":true}\n')
         deadline = time.time() + timeout
         buf = ""
+        last_mode: Optional[int] = None
+        sats_used = 0
+        sats_vis = 0
         while time.time() < deadline:
             chunk = sock.recv(4096).decode("utf-8", errors="ignore")
             if not chunk:
@@ -2994,12 +3001,25 @@ def query_gpsd_once(
                     obj = json.loads(line)
                 except Exception:
                     continue
-                if obj.get("class") == "TPV" and int(obj.get("mode", 0)) >= 2:
-                    lat = obj.get("lat")
-                    lon = obj.get("lon")
-                    if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
-                        return (float(lat), float(lon)), f"GPS Fix ({lat:.4f}, {lon:.4f})"
-        return None, "gpsd reachable, waiting for satellite fix (mode < 2)"
+                cls = obj.get("class")
+                if cls == "SKY":
+                    sats = obj.get("satellites")
+                    if isinstance(sats, list):
+                        sats_vis = len(sats)
+                        sats_used = sum(1 for s in sats if isinstance(s, dict) and s.get("used"))
+                elif cls == "TPV":
+                    mode_v = int(obj.get("mode", 0) or 0)
+                    last_mode = mode_v
+                    if mode_v >= 2:
+                        lat = obj.get("lat")
+                        lon = obj.get("lon")
+                        if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+                            mode_txt = "3D" if mode_v >= 3 else "2D"
+                            sat_txt = f" · {sats_used}/{sats_vis} sats" if sats_vis else ""
+                            return (float(lat), float(lon)), f"gpsd {mode_txt} Fix ({lat:.5f}, {lon:.5f}{sat_txt})"
+        sat_note = f", sats {sats_used}/{sats_vis}" if sats_vis else ""
+        mode_note = f"mode {last_mode}" if last_mode is not None else "no TPV yet"
+        return None, f"gpsd connected ({mode_note}{sat_note}) — waiting for satellite fix"
     except Exception as exc:
         return None, f"gpsd unavailable ({host}:{port}): {exc}"
     finally:
@@ -3029,9 +3049,9 @@ def _parse_nmea_coord(val: str, hemi: str) -> Optional[float]:
 
 
 def _query_nmea_serial_once(timeout: float = 3.5) -> Tuple[Optional[Tuple[float, float]], str]:
-    """Direct NMEA fallback on uConsole AIO v2 UART (/dev/serial0, /dev/ttyAMA0) for dialout users."""
-    candidates = ["/dev/serial0", "/dev/ttyAMA0", "/dev/ttyS0"]
-    last_err = "No NMEA UART device found"
+    """Direct NMEA fallback on uConsole AIO v2 UART (/dev/serial0, /dev/ttyAMA0, /dev/ttyACM0)."""
+    candidates = ["/dev/serial0", "/dev/ttyAMA0", "/dev/ttyS0", "/dev/ttyACM0", "/dev/ttyUSB0"]
+    last_err = "No NMEA UART/USB GPS device found"
     for dev in candidates:
         if not os.path.exists(dev):
             continue
@@ -3050,6 +3070,8 @@ def _query_nmea_serial_once(timeout: float = 3.5) -> Tuple[Optional[Tuple[float,
                 deadline = time.time() + timeout
                 buf = ""
                 saw_nmea = False
+                nmea_sats = 0
+                nmea_sentences = 0
                 while time.time() < deadline:
                     try:
                         chunk = os.read(fd, 512).decode("ascii", errors="ignore")
@@ -3066,22 +3088,41 @@ def _query_nmea_serial_once(timeout: float = 3.5) -> Tuple[Optional[Tuple[float,
                         if not line.startswith("$"):
                             continue
                         saw_nmea = True
+                        nmea_sentences += 1
                         parts = line.split("*")
                         fields = parts[0].split(",")
                         talker = fields[0][3:] if len(fields[0]) >= 6 else ""
-                        if talker == "GGA" and len(fields) >= 7 and fields[6] not in ("", "0"):
-                            lat = _parse_nmea_coord(fields[2], fields[3])
-                            lon = _parse_nmea_coord(fields[4], fields[5])
-                            if lat is not None and lon is not None:
-                                return (lat, lon), f"NMEA Fix via {dev} ({lat:.4f}, {lon:.4f})"
+                        if talker == "GGA" and len(fields) >= 8:
+                            try:
+                                if fields[7].isdigit():
+                                    nmea_sats = max(nmea_sats, int(fields[7]))
+                            except Exception:
+                                pass
+                            if fields[6] not in ("", "0"):
+                                lat = _parse_nmea_coord(fields[2], fields[3])
+                                lon = _parse_nmea_coord(fields[4], fields[5])
+                                if lat is not None and lon is not None:
+                                    sat_s = f" · {nmea_sats} sats" if nmea_sats else ""
+                                    return (lat, lon), f"NMEA Fix via {dev} ({lat:.5f}, {lon:.5f}{sat_s})"
+                        elif talker == "GSV" and len(fields) >= 4:
+                            try:
+                                if fields[3].isdigit():
+                                    nmea_sats = max(nmea_sats, int(fields[3]))
+                            except Exception:
+                                pass
                         elif talker == "RMC" and len(fields) >= 7 and fields[2] == "A":
                             lat = _parse_nmea_coord(fields[3], fields[4])
                             lon = _parse_nmea_coord(fields[5], fields[6])
                             if lat is not None and lon is not None:
-                                return (lat, lon), f"NMEA Fix via {dev} ({lat:.4f}, {lon:.4f})"
+                                sat_s = f" · {nmea_sats} sats" if nmea_sats else ""
+                                return (lat, lon), f"NMEA Fix via {dev} ({lat:.5f}, {lon:.5f}{sat_s})"
                 if saw_nmea:
-                    return None, f"GPS receiver active on {dev}, waiting for satellite fix (clear sky needed)"
-                last_err = f"{dev} open, no NMEA data received"
+                    sat_s = f" · {nmea_sats} sats in view" if nmea_sats else ""
+                    return (
+                        None,
+                        f"GPS active on {dev} ({nmea_sentences} NMEA msgs{sat_s}) — waiting for satellite fix",
+                    )
+                last_err = f"{dev} open, no NMEA data received (check GPS rail / baud rate)"
             finally:
                 os.close(fd)
         except Exception as exc:
@@ -3090,17 +3131,41 @@ def _query_nmea_serial_once(timeout: float = 3.5) -> Tuple[Optional[Tuple[float,
 
 
 def query_uconsole_gps(
-    aio: Optional["AioV2Controller"] = None, allow_rail_hook: bool = True
+    aio: Optional["AioV2Controller"] = None,
+    allow_rail_hook: bool = True,
+    status_cb: Optional[Callable[[str], None]] = None,
 ) -> Tuple[Optional[Tuple[float, float]], str]:
     """Queries uConsole AIO v2 GPS: optional aiov2_ctl GPS on (+2s), Polkit gpsd start, gpsd JSON, NMEA fallback."""
+    def _emit(text: str) -> None:
+        if status_cb is not None:
+            try:
+                status_cb(text)
+            except Exception:
+                pass
+
     if aio is not None and allow_rail_hook and not aio.gps_turned_on_by_app:
-        aio.set_gps(True, True)
+        _emit("Enabling AIO v2 GPS power rail (aiov2_ctl GPS on + 2.0s wait)...")
+        ok_rail, rail_msg = aio.set_gps(True, True)
+        if rail_msg:
+            _emit(rail_msg)
+        elif not ok_rail:
+            _emit("aiov2_ctl not found — probing gpsd & UART directly")
+    elif aio is not None and aio.gps_turned_on_by_app:
+        _emit("AIO v2 GPS power rail already ON")
+    elif not allow_rail_hook:
+        _emit("AIO v2 GPS rail hook disabled — probing gpsd & UART directly")
+
+    _emit("Querying gpsd (127.0.0.1:2947)...")
     pos, msg = query_gpsd_once(timeout=2.5)
     if pos:
+        _emit(msg)
         return pos, msg
-    if allow_rail_hook:
+    _emit(msg)
+
+    if allow_rail_hook and "unavailable" in msg.lower():
         systemctl = shutil.which("systemctl")
         if systemctl:
+            _emit("Starting gpsd.socket / gpsd.service (Polkit, no sudo)...")
             try:
                 subprocess.run(
                     [systemctl, "--no-ask-password", "start", "gpsd.socket", "gpsd.service"],
@@ -3110,13 +3175,18 @@ def query_uconsole_gps(
                     timeout=3.5,
                 )
                 time.sleep(0.8)
-            except Exception:
-                pass
-            pos2, msg2 = query_gpsd_once(timeout=3.0)
+            except Exception as exc:
+                _emit(f"systemctl start gpsd note: {exc}")
+            pos2, msg2 = query_gpsd_once(timeout=2.5)
             if pos2:
+                _emit(msg2)
                 return pos2, msg2
+            _emit(msg2)
             msg = msg2
+
+    _emit("Checking direct NMEA UART (/dev/serial0, /dev/ttyAMA0, /dev/ttyACM0)...")
     nmea_pos, nmea_msg = _query_nmea_serial_once(timeout=3.0)
+    _emit(nmea_msg)
     if nmea_pos:
         return nmea_pos, nmea_msg
     if "waiting for satellite fix" in nmea_msg.lower():
@@ -3260,9 +3330,20 @@ class RadarScopeWidget(QWidget):
 
         base_x = int(math.floor(c_tx))
         base_y = int(math.floor(c_ty))
-        style_key = f"{self.map_style}:{self.theme['bg_scope']}"
+        style_key = (
+            "no-tint"
+            if self.map_style == "no-tint"
+            else f"{self.map_style}:{self.theme['bg_scope']}"
+        )
 
         painter.save()
+        if self.map_style == "no-tint":
+            # Neutral black backing so map_opacity darkens cleanly without green/amber/blue app tint
+            painter.setOpacity(1.0)
+            painter.fillRect(
+                QRectF(cx - radius, cy - radius, radius * 2.0, radius * 2.0),
+                QColor(0, 0, 0, 255),
+            )
         painter.setOpacity(max(0.0, min(1.0, self.map_opacity / 100.0)))
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
@@ -3673,18 +3754,18 @@ class AircraftDetailsDialog(QDialog):
         self.language = language
         s = UI_STRINGS.get(language, UI_STRINGS["en"])
         self.setWindowTitle(f"{ac.callsign or ac.icao} — Planespotters.net")
-        self.resize(620, 520)
-        self.setMaximumSize(920, 660)
+        self.resize(660, 560)
+        self.setMaximumSize(960, 680)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 10, 12, 12)
-        root.setSpacing(10)
+        root.setSpacing(8)
 
         # Header (native window manager close button & Esc close the popup)
         hdr = QHBoxLayout()
         hdr.setSpacing(10)
         title_lbl = QLabel(
-            f"<b style='font-size:13pt;color:{theme['accent']}'>{ac.callsign or ac.icao}</b>  "
+            f"<b style='font-size:14pt;color:{theme['accent']}'>{ac.callsign or ac.icao}</b>  "
             f"<span style='color:{theme['text_secondary']}'>HEX {ac.icao}</span>"
         )
         self.btn_open_ps = QPushButton(s["det_open_ps"])
@@ -3699,7 +3780,7 @@ class AircraftDetailsDialog(QDialog):
         # Photo area (RAM-only QPixmap)
         self.lbl_photo = QLabel(s["det_loading"])
         self.lbl_photo.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_photo.setMinimumHeight(230)
+        self.lbl_photo.setMinimumHeight(210)
         self.lbl_photo.setStyleSheet(
             f"background-color:{theme['bg_canvas']};border:1px solid {theme['border']};"
             f"color:{theme['text_muted']};padding:8px;"
@@ -3710,7 +3791,7 @@ class AircraftDetailsDialog(QDialog):
         self.lbl_credit.setStyleSheet(f"color:{theme['text_muted']};font-size:9pt;")
         root.addWidget(self.lbl_credit)
 
-        # Metadata & live telemetry grid (Squawk removed; dedicated 3-line Route block)
+        # Metadata & live telemetry grid (Squawk removed; dedicated 3-line Route block; +2pt data values)
         info_frame = QFrame()
         info_frame.setStyleSheet(
             f"background-color:{theme['bg_panel_alt']};border:1px solid {theme['border']};padding:8px;"
@@ -3728,9 +3809,9 @@ class AircraftDetailsDialog(QDialog):
         for idx, (key, cap, val) in enumerate(fields):
             r, c = divmod(idx, 2)
             c_lbl = QLabel(cap.upper())
-            c_lbl.setStyleSheet(f"color:{theme['text_muted']};font-size:8pt;border:none;")
+            c_lbl.setStyleSheet(f"color:{theme['text_muted']};font-size:9pt;border:none;")
             v_lbl = QLabel(val)
-            v_lbl.setStyleSheet(f"color:{theme['text_primary']};font-weight:700;font-size:10.5pt;border:none;")
+            v_lbl.setStyleSheet(f"color:{theme['text_primary']};font-weight:700;font-size:12.5pt;border:none;")
             v_lbl.setWordWrap(True)
             box = QVBoxLayout()
             box.setSpacing(1)
@@ -3739,21 +3820,21 @@ class AircraftDetailsDialog(QDialog):
             grid.addLayout(box, r, c)
             self._info_labels[key] = v_lbl
 
-        # Full-width 3-line Route section: ICAO / IATA / Cities
+        # Full-width 3-line Route section: ICAO / IATA / Cities (+2pt data values)
         route_cap = QLabel("ROUTE (ICAO · IATA · CITIES)")
-        route_cap.setStyleSheet(f"color:{theme['text_muted']};font-size:8pt;border:none;")
+        route_cap.setStyleSheet(f"color:{theme['text_muted']};font-size:9pt;border:none;")
         self.lbl_route_icao = QLabel("—")
         self.lbl_route_icao.setStyleSheet(
-            f"color:{theme['text_primary']};font-weight:700;font-size:10.5pt;border:none;"
+            f"color:{theme['text_primary']};font-weight:700;font-size:12.5pt;border:none;"
         )
         self.lbl_route_iata = QLabel("")
         self.lbl_route_iata.setStyleSheet(
-            f"color:{theme['accent']};font-weight:700;font-size:10pt;border:none;"
+            f"color:{theme['accent']};font-weight:700;font-size:12pt;border:none;"
         )
         self.lbl_route_iata.setVisible(False)
         self.lbl_route_cities = QLabel("")
         self.lbl_route_cities.setStyleSheet(
-            f"color:{theme['text_secondary']};font-weight:500;font-size:9.5pt;border:none;"
+            f"color:{theme['text_secondary']};font-weight:500;font-size:11.5pt;border:none;"
         )
         self.lbl_route_cities.setWordWrap(True)
         self.lbl_route_cities.setVisible(False)
@@ -3775,7 +3856,8 @@ class AircraftDetailsDialog(QDialog):
             f"ALT: <b>{alt_s}</b>  ·  SPD: <b>{spd_s}</b>  ·  HDG: <b>{int(round(ac.heading_deg)):03d}°</b>  ·  "
             f"DIST: <b>{dst_s}</b>  ·  POS: {format_coord(ac.lat, 'N', 'S')} {format_coord(ac.lon, 'E', 'W')}"
         )
-        telem.setStyleSheet(f"color:{theme['text_secondary']};font-size:9.5pt;")
+        telem.setStyleSheet(f"color:{theme['text_secondary']};font-size:11pt;")
+        telem.setWordWrap(True)
         root.addWidget(telem)
 
         self.details_loaded.connect(self._on_details_loaded)
@@ -3829,24 +3911,37 @@ class AircraftDetailsDialog(QDialog):
 
 
 class ConfigDialog(QDialog):
-    """Tabbed configuration dialog for Station, Map Underlay, Font Size, Units, Weather, Airports & Web UI."""
+    """Tabbed configuration dialog for Station, Map Underlay, Font Size, Units, Weather, Airports, GPS & Web UI."""
+
+    _gps_log_sig = pyqtSignal(str)
+    _gps_state_sig = pyqtSignal(str)
+    _gps_fix_sig = pyqtSignal(float, float, str)
 
     def __init__(
         self,
         cfg: Dict[str, Any],
         web_ui_status: str = "",
         web_ui_url: str = "http://localhost:8088",
+        aio: Optional["AioV2Controller"] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self.cfg = dict(cfg)
         self._web_ui_url = web_ui_url
+        self._aio = aio
+        self._gps_stop_event = threading.Event()
+        self._gps_running = False
+        self._gps_fix_coords: Optional[Tuple[float, float]] = None
+        self._gps_used = False
+        self._gps_log_sig.connect(self._append_gps_log)
+        self._gps_state_sig.connect(self._set_gps_state_label)
+        self._gps_fix_sig.connect(self._on_gps_fix_update)
         self.airports: List[Dict[str, Any]] = json.loads(
             json.dumps(cfg.get("airports", default_airports()))
         )
         lang = cfg.get("language", "en")
         self.setWindowTitle(UI_STRINGS.get(lang, UI_STRINGS["en"])["cfg_title"])
-        self.resize(880, 650)
+        self.resize(840, 640)
         self.setMaximumSize(1240, 695)
 
         root = QVBoxLayout(self)
@@ -3855,12 +3950,15 @@ class ConfigDialog(QDialog):
         # Tab 1: Station, Units, Font Size, Weather, OSM Map Underlay & Custom Radar Rings
         tab_station_scroll = QScrollArea()
         tab_station_scroll.setWidgetResizable(True)
+        tab_station_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         tab_station_scroll.setFrameShape(QFrame.Shape.NoFrame)
         tab_station = QWidget()
         g1 = QGridLayout(tab_station)
-        g1.setHorizontalSpacing(14)
-        g1.setVerticalSpacing(8)
+        g1.setHorizontalSpacing(10)
+        g1.setVerticalSpacing(7)
         g1.setContentsMargins(6, 6, 8, 8)
+        g1.setColumnStretch(1, 1)
+        g1.setColumnStretch(3, 1)
 
         self.lang_combo = QComboBox()
         self.lang_combo.addItem("English (Default)", "en")
@@ -3940,12 +4038,19 @@ class ConfigDialog(QDialog):
         g1.addWidget(self.sweep_chk, 6, 2, 1, 2)
 
         # OpenStreetMap Radar Underlay controls
-        self.map_chk = QCheckBox("Show OpenStreetMap Radar Underlay [B]")
+        self.map_chk = QCheckBox("Show OSM Radar Underlay [B]")
         self.map_chk.setChecked(bool(cfg.get("show_map_underlay", False)))
         self.map_style_combo = QComboBox()
         self.map_style_combo.addItem("Dark ATC Tint (low glare)", "dark-atc")
         self.map_style_combo.addItem("Original OpenStreetMap", "osm")
-        self.map_style_combo.setCurrentIndex(1 if cfg.get("map_style") == "osm" else 0)
+        self.map_style_combo.addItem("No Tint", "no-tint")
+        cur_ms = str(cfg.get("map_style", "dark-atc"))
+        ms_idx = 0
+        for idx_m in range(self.map_style_combo.count()):
+            if self.map_style_combo.itemData(idx_m) == cur_ms:
+                ms_idx = idx_m
+                break
+        self.map_style_combo.setCurrentIndex(ms_idx)
 
         op_row = QHBoxLayout()
         self.map_opacity_slider = QSlider(Qt.Orientation.Horizontal)
@@ -3968,19 +4073,20 @@ class ConfigDialog(QDialog):
         g1.addWidget(QLabel("Offline Tile Dir:"), 9, 0)
         g1.addWidget(self.map_tile_dir_edit, 9, 1, 1, 3)
 
-        # Custom Radar Rings (Radius R1–R4)
+        # Custom Radar Rings (Radius R1–R4) in compact 2x2 grid so dialog stays narrow
         self.custom_rings_chk = QCheckBox("Custom Radar Rings (Radius R1–R4)")
         self.custom_rings_chk.setChecked(bool(cfg.get("custom_rings_enabled", False)))
         btn_rings_1234 = QPushButton("Preset 1-2-3-4")
         btn_rings_1234.setToolTip("Set rings 1..4 to 1, 2, 3, 4 (km/NM)")
 
-        rings_row = QHBoxLayout()
-        rings_row.setSpacing(8)
+        rings_grid = QGridLayout()
+        rings_grid.setHorizontalSpacing(10)
+        rings_grid.setVerticalSpacing(4)
         init_rings = sanitize_custom_rings(cfg.get("custom_rings"))
         unit_suf_init = " km" if cfg.get("units") == "metric" else " NM"
         self.ring_spins: List[QDoubleSpinBox] = []
         for idx_r in range(4):
-            rings_row.addWidget(QLabel(f"R{idx_r + 1}:"))
+            rr, rc = divmod(idx_r, 2)
             sp = QDoubleSpinBox()
             sp.setRange(0.2, 400.0)
             sp.setDecimals(1)
@@ -3988,7 +4094,8 @@ class ConfigDialog(QDialog):
             sp.setValue(float(init_rings[idx_r]))
             sp.setSuffix(unit_suf_init)
             self.ring_spins.append(sp)
-            rings_row.addWidget(sp, stretch=1)
+            rings_grid.addWidget(QLabel(f"R{idx_r + 1}:"), rr, rc * 2)
+            rings_grid.addWidget(sp, rr, rc * 2 + 1)
 
         def _apply_preset_1234() -> None:
             for i_s, sp_w in enumerate(self.ring_spins):
@@ -4006,7 +4113,7 @@ class ConfigDialog(QDialog):
         g1.addWidget(self.custom_rings_chk, 10, 0, 1, 3)
         g1.addWidget(btn_rings_1234, 10, 3)
         g1.addWidget(QLabel("Ring Radii:"), 11, 0)
-        g1.addLayout(rings_row, 11, 1, 1, 3)
+        g1.addLayout(rings_grid, 11, 1, 1, 3)
         g1.setRowStretch(12, 1)
         tab_station_scroll.setWidget(tab_station)
         tabs.addTab(tab_station_scroll, "General & Map")
@@ -4040,11 +4147,13 @@ class ConfigDialog(QDialog):
         v2.addWidget(self.apt_list, stretch=1)
 
         add_grid = QGridLayout()
+        add_grid.setHorizontalSpacing(8)
+        add_grid.setVerticalSpacing(4)
         self.a_iata = QLineEdit()
-        self.a_iata.setPlaceholderText("IATA (INN)")
+        self.a_iata.setPlaceholderText("INN")
         self.a_iata.setMaxLength(4)
         self.a_icao = QLineEdit()
-        self.a_icao.setPlaceholderText("ICAO (LOWI)")
+        self.a_icao.setPlaceholderText("LOWI")
         self.a_name = QLineEdit()
         self.a_name.setPlaceholderText("Name / City")
         self.a_lat = QLineEdit()
@@ -4054,20 +4163,21 @@ class ConfigDialog(QDialog):
         self.a_hdg = QLineEdit("90")
         self.a_hdg.setPlaceholderText("78, 160")
         self.a_len = QLineEdit("1.80")
+        # Compact 2-row grid prevents Tab 2 from forcing dialog wide
         add_grid.addWidget(QLabel("IATA"), 0, 0)
         add_grid.addWidget(QLabel("ICAO"), 0, 1)
-        add_grid.addWidget(QLabel("Name"), 0, 2)
-        add_grid.addWidget(QLabel("Lat"), 0, 3)
-        add_grid.addWidget(QLabel("Lon"), 0, 4)
-        add_grid.addWidget(QLabel("RWY °"), 0, 5)
-        add_grid.addWidget(QLabel("Len NM"), 0, 6)
+        add_grid.addWidget(QLabel("Name / City"), 0, 2, 1, 2)
         add_grid.addWidget(self.a_iata, 1, 0)
         add_grid.addWidget(self.a_icao, 1, 1)
-        add_grid.addWidget(self.a_name, 1, 2)
-        add_grid.addWidget(self.a_lat, 1, 3)
-        add_grid.addWidget(self.a_lon, 1, 4)
-        add_grid.addWidget(self.a_hdg, 1, 5)
-        add_grid.addWidget(self.a_len, 1, 6)
+        add_grid.addWidget(self.a_name, 1, 2, 1, 2)
+        add_grid.addWidget(QLabel("Lat"), 2, 0)
+        add_grid.addWidget(QLabel("Lon"), 2, 1)
+        add_grid.addWidget(QLabel("RWY °"), 2, 2)
+        add_grid.addWidget(QLabel("Len NM"), 2, 3)
+        add_grid.addWidget(self.a_lat, 3, 0)
+        add_grid.addWidget(self.a_lon, 3, 1)
+        add_grid.addWidget(self.a_hdg, 3, 2)
+        add_grid.addWidget(self.a_len, 3, 3)
         v2.addLayout(add_grid)
 
         apt_btns = QHBoxLayout()
@@ -4087,6 +4197,7 @@ class ConfigDialog(QDialog):
         # Tab 3: Data Sources, AIO v2 Hardware & Local Web UI (scrollable for max font size)
         tab_feeds_scroll = QScrollArea()
         tab_feeds_scroll.setWidgetResizable(True)
+        tab_feeds_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         tab_feeds_scroll.setFrameShape(QFrame.Shape.NoFrame)
         tab_feeds = QWidget()
         f3 = QFormLayout(tab_feeds)
@@ -4163,6 +4274,55 @@ class ConfigDialog(QDialog):
         tab_feeds_scroll.setWidget(tab_feeds)
         tabs.addTab(tab_feeds_scroll, "Data Sources & Hardware")
 
+        # Tab 4: Dedicated GPS Control, Live Status Log & Use GPS Position
+        tab_gps = QWidget()
+        v_gps = QVBoxLayout(tab_gps)
+        v_gps.setContentsMargins(10, 10, 10, 10)
+        v_gps.setSpacing(8)
+
+        gps_ctrl_row = QHBoxLayout()
+        gps_ctrl_row.setSpacing(8)
+        self.btn_gps_start = QPushButton("Activate GPS")
+        self.btn_gps_start.clicked.connect(self._start_gps_poll)
+        self.btn_gps_stop = QPushButton("Deactivate GPS")
+        self.btn_gps_stop.setEnabled(bool(self._aio and self._aio.gps_turned_on_by_app))
+        self.btn_gps_stop.clicked.connect(self._stop_gps_poll)
+        self.lbl_gps_state = QLabel(
+            "Status: GPS Rail ON (ready)"
+            if (self._aio and self._aio.gps_turned_on_by_app)
+            else "Status: Idle (GPS OFF)"
+        )
+        self.lbl_gps_state.setWordWrap(True)
+        gps_ctrl_row.addWidget(self.btn_gps_start)
+        gps_ctrl_row.addWidget(self.btn_gps_stop)
+        gps_ctrl_row.addWidget(self.lbl_gps_state, stretch=1)
+        v_gps.addLayout(gps_ctrl_row)
+
+        lbl_log_hdr = QLabel("GPS Status & Diagnostics Log:")
+        v_gps.addWidget(lbl_log_hdr)
+
+        self.gps_log = QPlainTextEdit()
+        self.gps_log.setReadOnly(True)
+        self.gps_log.setPlaceholderText(
+            "Click 'Activate GPS' to enable the AIO v2 GPS power rail, check gpsd / UART NMEA, and watch live satellite status..."
+        )
+        v_gps.addWidget(self.gps_log, stretch=1)
+
+        loc_lbl = QLabel("Current Location:")
+        v_gps.addWidget(loc_lbl)
+
+        self.gps_loc_edit = QLineEdit()
+        self.gps_loc_edit.setReadOnly(True)
+        self.gps_loc_edit.setPlaceholderText("Waiting for GPS fix...")
+        v_gps.addWidget(self.gps_loc_edit)
+
+        self.btn_use_gps = QPushButton("Use GPS Position")
+        self.btn_use_gps.setEnabled(False)
+        self.btn_use_gps.clicked.connect(self._apply_gps_position)
+        v_gps.addWidget(self.btn_use_gps)
+
+        tabs.addTab(tab_gps, "GPS")
+
         root.addWidget(tabs)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
@@ -4170,6 +4330,87 @@ class ConfigDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
+
+    def _append_gps_log(self, msg: str) -> None:
+        ts = time.strftime("%H:%M:%S")
+        self.gps_log.appendPlainText(f"[{ts}] {msg}")
+        sb = self.gps_log.verticalScrollBar()
+        if sb is not None:
+            sb.setValue(sb.maximum())
+
+    def _set_gps_state_label(self, txt: str) -> None:
+        self.lbl_gps_state.setText(f"Status: {txt}")
+
+    def _on_gps_fix_update(self, lat: float, lon: float, info: str) -> None:
+        self._gps_fix_coords = (lat, lon)
+        lat_hemi = "N" if lat >= 0 else "S"
+        lon_hemi = "E" if lon >= 0 else "W"
+        self.gps_loc_edit.setText(f"{abs(lat):.5f}° {lat_hemi}, {abs(lon):.5f}° {lon_hemi}  ({info})")
+        self.btn_use_gps.setEnabled(True)
+        self.lbl_gps_state.setText("Status: GPS Fix acquired")
+
+    def _start_gps_poll(self) -> None:
+        if self._gps_running:
+            return
+        self._gps_running = True
+        self._gps_stop_event.clear()
+        self.btn_gps_start.setEnabled(False)
+        self.btn_gps_stop.setEnabled(True)
+        self._set_gps_state_label("Activating GPS & acquiring fix...")
+        allow_hook = self.aio_gps_chk.isChecked()
+
+        def _worker() -> None:
+            attempt = 0
+            while not self._gps_stop_event.is_set():
+                attempt += 1
+                self._gps_log_sig.emit(f"--- GPS scan #{attempt} ---")
+                pos, msg = query_uconsole_gps(
+                    self._aio,
+                    allow_rail_hook=allow_hook,
+                    status_cb=lambda line: self._gps_log_sig.emit(line),
+                )
+                if self._gps_stop_event.is_set():
+                    break
+                if pos is not None:
+                    lat, lon = pos
+                    self._gps_fix_sig.emit(lat, lon, msg)
+                    self._gps_state_sig.emit("GPS Fix acquired (updating every 4s)")
+                    self._gps_stop_event.wait(4.0)
+                else:
+                    self._gps_state_sig.emit("Searching for satellites...")
+                    self._gps_stop_event.wait(2.5)
+            self._gps_running = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _stop_gps_poll(self) -> None:
+        self._gps_stop_event.set()
+        self._gps_running = False
+        self.btn_gps_start.setEnabled(True)
+        self.btn_gps_stop.setEnabled(False)
+        if self._aio is not None and self._aio.gps_turned_on_by_app:
+            _, rail_msg = self._aio.set_gps(False, True)
+            self._append_gps_log(rail_msg or "AIO v2 GPS Rail OFF")
+        else:
+            self._append_gps_log("GPS polling stopped.")
+        self._set_gps_state_label("GPS stopped (OFF)")
+
+    def _apply_gps_position(self) -> None:
+        if self._gps_fix_coords is None:
+            return
+        lat, lon = self._gps_fix_coords
+        self._gps_stop_event.set()
+        self._gps_running = False
+        self.lat_edit.setText(f"{lat:.5f}")
+        self.lon_edit.setText(f"{lon:.5f}")
+        self.lbl_edit.setText("GPS Position")
+        self._gps_used = True
+        self.accept()
+
+    def done(self, result: int) -> None:  # type: ignore[override]
+        self._gps_stop_event.set()
+        self._gps_running = False
+        super().done(result)
 
     def _search_airports_catalog(self) -> None:
         q = self.apt_search_edit.text().strip()
@@ -4313,7 +4554,12 @@ class ConfigDialog(QDialog):
                 out["center_lon"] = lon
         except ValueError:
             pass
-        out["center_label"] = self.lbl_edit.text().strip()[:12] or "CENTER"
+        lbl_val = self.lbl_edit.text().strip()[:16] or "CENTER"
+        out["center_label"] = lbl_val
+        if self._gps_used or lbl_val == "GPS Position":
+            out["location_source"] = "gps"
+        elif out.get("location_source") == "gps":
+            out["location_source"] = "manual"
         out["weather_icao"] = re.sub(r"[^A-Z0-9]", "", self.wx_icao_edit.text().upper())[:4]
         out["poll_interval_sec"] = self.poll_spin.value()
         out["online_source"] = str(self.online_src_combo.currentData() or "airplanes.live")
@@ -4356,7 +4602,10 @@ class MainWindow(QMainWindow):
         self.selected_icao: Optional[str] = None
         self.sort_key: str = "distance"
         self.sort_asc: bool = True
-        self.gps_active: bool = False
+        self.gps_active: bool = (
+            str(self.cfg.get("location_source", "")) == "gps"
+            or str(self.cfg.get("center_label", "")) == "GPS Position"
+        )
         self.status_notice: str = ""
         self.sdr_rail_on: bool = False
         self.weather_data: Optional[Dict[str, Any]] = None
@@ -4427,7 +4676,10 @@ class MainWindow(QMainWindow):
 
     def _apply_external_config(self, next_cfg: Dict[str, Any]) -> None:
         self.cfg = next_cfg
-        self.gps_active = False
+        self.gps_active = (
+            str(self.cfg.get("location_source", "")) == "gps"
+            or str(self.cfg.get("center_label", "")) == "GPS Position"
+        )
         save_config(self.cfg)
         self.poll_timer.setInterval(int(self.cfg["poll_interval_sec"]) * 1000)
         self.beast.update_reference(self.cfg["center_lat"], self.cfg["center_lon"])
@@ -4485,7 +4737,6 @@ class MainWindow(QMainWindow):
         self.btn_units = QPushButton("U")
         self.btn_map = QPushButton("B:MAP")
         self.btn_weather = QPushButton("W:WX")
-        self.btn_gps = QPushButton("G:GPS")
         self.btn_cfg = QPushButton("[C]")
 
         self.btn_zoom_in.clicked.connect(lambda: self._step_range(-1))
@@ -4496,13 +4747,12 @@ class MainWindow(QMainWindow):
         self.btn_units.clicked.connect(self._toggle_units)
         self.btn_map.clicked.connect(self._toggle_map_underlay)
         self.btn_weather.clicked.connect(self._toggle_weather)
-        self.btn_gps.clicked.connect(self._trigger_gps)
         self.btn_cfg.clicked.connect(self._open_config)
 
         for btn in (
             self.btn_zoom_in, self.btn_zoom_out, self.btn_mode, self.btn_theme,
             self.btn_labels, self.btn_units, self.btn_map, self.btn_weather,
-            self.btn_gps, self.btn_cfg,
+            self.btn_cfg,
         ):
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             cl.addWidget(btn)
@@ -4542,6 +4792,15 @@ class MainWindow(QMainWindow):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setShowGrid(False)
         self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        # Align Callsign column flush with the detail panel callsign below (12px from left edge)
+        class _CallsignLeftPadDelegate(QStyledItemDelegate):
+            def paint(self, painter, option, index) -> None:  # type: ignore[override]
+                opt = option
+                opt.rect = opt.rect.adjusted(9, 0, -2, 0)
+                super().paint(painter, opt, index)
+
+        self._cs_delegate = _CallsignLeftPadDelegate(self.table)
+        self.table.setItemDelegateForColumn(0, self._cs_delegate)
         hdr = self.table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for col in (1, 2, 3, 4, 5):
@@ -4551,8 +4810,11 @@ class MainWindow(QMainWindow):
         sb.addWidget(self.table, stretch=1)
 
         self.detail_frame = QFrame()
+        self.detail_frame.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum
+        )
         dl = QVBoxLayout(self.detail_frame)
-        dl.setContentsMargins(12, 8, 12, 6)
+        dl.setContentsMargins(12, 5, 12, 5)
         dl.setSpacing(4)
 
         hdr_row = QHBoxLayout()
@@ -4572,8 +4834,9 @@ class MainWindow(QMainWindow):
         dl.addLayout(hdr_row)
 
         grid = QGridLayout()
+        grid.setContentsMargins(0, 1, 0, 1)
         grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(6)
+        grid.setVerticalSpacing(3)
         self.det_captions: Dict[str, QLabel] = {}
         self.det_fields: Dict[str, QLabel] = {}
         specs = [
@@ -4596,9 +4859,10 @@ class MainWindow(QMainWindow):
 
         self.lbl_keys = QLabel("")
         self.lbl_keys.setObjectName("keyHint")
+        self.lbl_keys.setWordWrap(False)
         dl.addWidget(self.lbl_keys)
 
-        sb.addWidget(self.detail_frame)
+        sb.addWidget(self.detail_frame, stretch=0)
         h_layout.addWidget(self.sidebar)
 
     def _apply_theme(self) -> None:
@@ -4610,21 +4874,20 @@ class MainWindow(QMainWindow):
         hdr_pt = 8.5 + min(3, pt)
         cap_pt = 7.5 + min(2.5, pt)
         val_pt = 10.5 + min(3.5, pt)
-        key_pt = 7.5 + min(2.5, pt)
+        key_pt = 8.5 + min(2.5, pt)
         wx_pt = 8.5 + min(3, pt)
         wx_raw_pt = 7.5 + min(2.5, pt)
 
         self.status_bar_frame.setFixedHeight(40 + pt * 2)
         self.ctrl_frame.setFixedHeight(36 + pt * 2)
-        self.detail_frame.setFixedHeight(224 + pt * 11)
 
-        # Scale fixed table column widths cleanly for +0..+4pt (total <= 385px, leaving >=185px for Callsign)
+        # Shift ALT..V/S ~6px left (shrinking Callsign right edge by ~4pt) so V/S has generous room
         col_widths = (
             (1, 82 + pt * 4),
             (2, 60 + pt * 4),
             (3, 62 + pt * 4),
             (4, 56 + pt * 3),
-            (5, 48 + pt * 3),
+            (5, 56 + pt * 3),
         )
         for col, width in col_widths:
             self.table.setColumnWidth(col, width)
@@ -4651,7 +4914,7 @@ class MainWindow(QMainWindow):
                 font-weight: 600;
             }}
             QPushButton:hover {{ border-color: {t['accent']}; color: {t['text_primary']}; }}
-            QLineEdit, QComboBox, QSpinBox, QListWidget {{
+            QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QListWidget, QPlainTextEdit {{
                 background-color: {t['bg_canvas']};
                 color: {t['text_primary']};
                 border: 1px solid {t['border']};
@@ -4667,20 +4930,26 @@ class MainWindow(QMainWindow):
                 border-bottom: 1px solid {t['border_strong']};
                 font-size: {tbl_pt}pt;
             }}
+            QTableWidget::item {{
+                padding-right: 4px;
+            }}
             QHeaderView::section {{
                 background-color: {t['bg_panel_alt']};
                 color: {t['text_muted']};
                 border: none;
                 border-bottom: 1px solid {t['border']};
-                padding: 4px 3px;
+                padding: 4px 4px;
                 font-size: {hdr_pt}pt;
                 font-weight: 700;
+            }}
+            QHeaderView::section:first {{
+                padding-left: 12px;
             }}
             QLabel#wxMain {{ color: {t['text_primary']}; font-size: {wx_pt}pt; }}
             QLabel#wxRaw {{ color: {t['text_muted']}; font-size: {wx_raw_pt}pt; }}
             QLabel#detCaption {{ color: {t['text_muted']}; font-size: {cap_pt}pt; }}
             QLabel#detValue {{ color: {t['text_primary']}; font-size: {val_pt}pt; font-weight: 700; }}
-            QLabel#keyHint {{ color: {t['text_muted']}; font-size: {key_pt}pt; border-top: 1px solid {t['border']}; padding-top: 4px; }}
+            QLabel#keyHint {{ color: {t['text_muted']}; font-size: {key_pt}pt; border-top: 1px solid {t['border']}; padding-top: 3px; }}
             """
         )
         self.status_bar_frame.setStyleSheet(
@@ -4712,8 +4981,10 @@ class MainWindow(QMainWindow):
         self.scope.font_size_offset = self._font_offset()
         self.scope.center_lat = float(self.cfg["center_lat"])
         self.scope.center_lon = float(self.cfg["center_lon"])
-        self.scope.center_label = format_airport_display_code(
-            str(self.cfg["center_label"]), self.cfg.get("airports")
+        self.scope.center_label = (
+            "GPS Position"
+            if self.gps_active or str(self.cfg.get("location_source", "")) == "gps"
+            else format_airport_display_code(str(self.cfg["center_label"]), self.cfg.get("airports"))
         )
         self.scope.show_airports = bool(self.cfg["show_airports"])
         self.scope.show_coastlines = bool(self.cfg["show_coastlines"])
@@ -5034,8 +5305,8 @@ class MainWindow(QMainWindow):
             f"<b style='color:{t['accent']}'>{mode_map[self.cfg['mode']]}</b> · {rng_s} · {len(self.aircraft_visible)}/{len(self.aircraft_all)}"
         )
         loc_s = (
-            "GPS FIX"
-            if self.gps_active
+            "GPS Position"
+            if self.gps_active or str(self.cfg.get("location_source", "")) == "gps"
             else format_airport_display_code(str(self.cfg["center_label"]), self.cfg.get("airports"))
         )
         sdr_s = s["sdr_on"] if self.sdr_rail_on else s["sdr_off"]
@@ -5049,7 +5320,6 @@ class MainWindow(QMainWindow):
             self.btn_units.setText("U:km" if self.cfg["units"] == "metric" else "U:NM")
             self.btn_map.setText("B:MAP")
             self.btn_weather.setText("W:WX")
-            self.btn_gps.setText("G:GPS")
         else:
             self.btn_mode.setText(f"[M]{mode_short}")
             self.btn_theme.setText(f"[T]{theme_short}")
@@ -5057,7 +5327,6 @@ class MainWindow(QMainWindow):
             self.btn_units.setText("[U]km" if self.cfg["units"] == "metric" else "[U]NM")
             self.btn_map.setText("[B]MAP")
             self.btn_weather.setText("[W]WX")
-            self.btn_gps.setText("[G]GPS")
 
         active_btn_css = (
             f"background-color:{t['bg_selected']};color:{t['accent']};border:1px solid {t['accent']};"
@@ -5326,20 +5595,13 @@ class MainWindow(QMainWindow):
         self.sort_asc = nxt in ("distance", "callsign")
         self._refresh_views()
 
-    def _trigger_gps(self) -> None:
-        self._set_notice(self._tr()["gps_query"])
-        allow_hook = bool(self.cfg.get("aiov2_gps_control", True))
-        threading.Thread(
-            target=lambda: self.signals.gps_ready.emit(*query_uconsole_gps(self.aio, allow_hook)),
-            daemon=True,
-        ).start()
-
     def _on_gps_ready(self, pos: Optional[Tuple[float, float]], msg: str) -> None:
         if pos:
             lat, lon = pos
             self.cfg["center_lat"] = lat
             self.cfg["center_lon"] = lon
-            self.cfg["center_label"] = "GPS"
+            self.cfg["center_label"] = "GPS Position"
+            self.cfg["location_source"] = "gps"
             self.gps_active = True
             save_config(self.cfg)
             self.beast.update_reference(lat, lon)
@@ -5355,11 +5617,15 @@ class MainWindow(QMainWindow):
             self.cfg,
             web_ui_status=self.web_ui.status,
             web_ui_url=self.web_ui.primary_url,
+            aio=self.aio,
             parent=self,
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.cfg = dlg.result_config()
-            self.gps_active = False
+            self.gps_active = (
+                str(self.cfg.get("location_source", "")) == "gps"
+                or str(self.cfg.get("center_label", "")) == "GPS Position"
+            )
             save_config(self.cfg)
             self.poll_timer.setInterval(int(self.cfg["poll_interval_sec"]) * 1000)
             self.beast.update_reference(self.cfg["center_lat"], self.cfg["center_lon"])
@@ -5390,6 +5656,8 @@ class MainWindow(QMainWindow):
             self._step_selection(1)
         elif key in (Qt.Key.Key_Up, Qt.Key.Key_Backtab):
             self._step_selection(-1)
+        elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self._open_aircraft_details()
         elif key == Qt.Key.Key_M:
             self._cycle_mode()
         elif key == Qt.Key.Key_T:
@@ -5404,8 +5672,6 @@ class MainWindow(QMainWindow):
             self._toggle_weather()
         elif key == Qt.Key.Key_S:
             self._cycle_sort()
-        elif key == Qt.Key.Key_G:
-            self._trigger_gps()
         elif key == Qt.Key.Key_C:
             self._open_config()
         elif key == Qt.Key.Key_F:
