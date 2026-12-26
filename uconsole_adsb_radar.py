@@ -385,6 +385,7 @@ class Aircraft:
     last_seen: float = field(default_factory=time.time)
     source: str = "ONLINE"
     rssi_db: Optional[float] = None
+    category: str = ""
     trail: List[Tuple[float, float]] = field(default_factory=list)
 
 
@@ -457,6 +458,12 @@ def default_config() -> Dict[str, Any]:
         "map_opacity": 45,
         "map_style": "dark-atc",
         "map_tile_dir": str(DEFAULT_TILE_DIR),
+        "exclude_type_gnd": False,
+        "exclude_type_twr": False,
+        "exclude_type_custom1_enabled": False,
+        "exclude_type_custom1": "",
+        "exclude_type_custom2_enabled": False,
+        "exclude_type_custom2": "",
         "fullscreen": False,
         "web_ui_enabled": True,
         "web_ui_host": "127.0.0.1",
@@ -626,8 +633,32 @@ def load_config() -> Dict[str, Any]:
     cfg["aiov2_gps_control"] = bool(cfg.get("aiov2_gps_control", True))
     cfg["map_tile_dir"] = str(cfg.get("map_tile_dir") or DEFAULT_TILE_DIR).strip()
     cfg["weather_icao"] = re.sub(r"[^A-Z0-9]", "", str(cfg.get("weather_icao", "")).upper())[:4]
+    cfg["exclude_type_gnd"] = bool(cfg.get("exclude_type_gnd", False))
+    cfg["exclude_type_twr"] = bool(cfg.get("exclude_type_twr", False))
+    cfg["exclude_type_custom1_enabled"] = bool(cfg.get("exclude_type_custom1_enabled", False))
+    cfg["exclude_type_custom1"] = re.sub(r"[^A-Z0-9]", "", str(cfg.get("exclude_type_custom1", "")).upper())[:8]
+    cfg["exclude_type_custom2_enabled"] = bool(cfg.get("exclude_type_custom2_enabled", False))
+    cfg["exclude_type_custom2"] = re.sub(r"[^A-Z0-9]", "", str(cfg.get("exclude_type_custom2", "")).upper())[:8]
     cfg["airports"] = sanitize_airports(cfg.get("airports"))
     return cfg
+
+
+def is_aircraft_excluded(ac: Aircraft, cfg: Dict[str, Any]) -> bool:
+    ac_type = (ac.aircraft_type or "").strip().upper()
+    cat = (ac.category or "").strip().upper()
+    if bool(cfg.get("exclude_type_gnd", False)) and (ac_type == "GND" or cat in ("C1", "C2")):
+        return True
+    if bool(cfg.get("exclude_type_twr", False)) and (ac_type == "TWR" or cat == "C3"):
+        return True
+    if bool(cfg.get("exclude_type_custom1_enabled", False)):
+        c1 = re.sub(r"[^A-Z0-9]", "", str(cfg.get("exclude_type_custom1", "")).upper())[:8]
+        if c1 and ac_type == c1:
+            return True
+    if bool(cfg.get("exclude_type_custom2_enabled", False)):
+        c2 = re.sub(r"[^A-Z0-9]", "", str(cfg.get("exclude_type_custom2", "")).upper())[:8]
+        if c2 and ac_type == c2:
+            return True
+    return False
 
 
 def save_config(cfg: Dict[str, Any]) -> None:
@@ -1250,6 +1281,29 @@ WEB_UI_HTML = r"""<!doctype html>
       </div>
 
       <div class="panel">
+        <h2>Exclude ICAO Types</h2>
+        <div class="checks" style="margin-top:0;margin-bottom:12px;">
+          <label><input type="checkbox" id="exclude_type_gnd"/> GND (Ground Vehicles · C1/C2)</label>
+          <label><input type="checkbox" id="exclude_type_twr"/> TWR (Tower / Fixed · C3)</label>
+        </div>
+        <div class="grid-2">
+          <div>
+            <label style="display:flex;align-items:center;gap:6px;text-transform:none;font-size:12px;color:var(--text);margin-bottom:6px;cursor:pointer;">
+              <input type="checkbox" id="exclude_type_custom1_enabled" style="width:auto;"/> Custom 1
+            </label>
+            <input id="exclude_type_custom1" type="text" maxlength="8" placeholder="e.g. GLID, C172" oninput="this.value=this.value.toUpperCase().replace(/[^A-Z0-9]/g,'')"/>
+          </div>
+          <div>
+            <label style="display:flex;align-items:center;gap:6px;text-transform:none;font-size:12px;color:var(--text);margin-bottom:6px;cursor:pointer;">
+              <input type="checkbox" id="exclude_type_custom2_enabled" style="width:auto;"/> Custom 2
+            </label>
+            <input id="exclude_type_custom2" type="text" maxlength="8" placeholder="e.g. EC35, BALL" oninput="this.value=this.value.toUpperCase().replace(/[^A-Z0-9]/g,'')"/>
+          </div>
+        </div>
+        <div class="hint">Excluded ICAO aircraft types (and ADS-B categories C1/C2 for GND, C3 for TWR) are hidden from both the aircraft list and the radar scope.</div>
+      </div>
+
+      <div class="panel">
         <h2>OpenStreetMap Radar Map Underlay</h2>
         <div class="checks" style="margin-top:0;margin-bottom:12px;">
           <label><input type="checkbox" id="show_map_underlay"/> Show OpenStreetMap Map Underlay on Radar Scope [B]</label>
@@ -1521,14 +1575,14 @@ function showSec(id) {
 async function loadCfg() {
   const res = await fetch('/api/config', { cache: 'no-store' });
   cfg = await res.json();
-  for (const k of ['language','units','font_size_offset','center_label','center_lat','center_lon','weather_icao','poll_interval_sec','local_feed_type','local_json_url','local_beast_host','local_beast_port','map_style','map_tile_dir','web_ui_host','web_ui_port','startup_range_nm']) {
+  for (const k of ['language','units','font_size_offset','center_label','center_lat','center_lon','weather_icao','poll_interval_sec','local_feed_type','local_json_url','local_beast_host','local_beast_port','map_style','map_tile_dir','exclude_type_custom1','exclude_type_custom2','web_ui_host','web_ui_port','startup_range_nm']) {
     const el = document.getElementById(k);
     if (el) el.value = cfg[k] ?? '';
   }
   const op = Number.isFinite(Number(cfg.map_opacity)) ? Number(cfg.map_opacity) : 45;
   document.getElementById('map_opacity').value = op;
   document.getElementById('map_opacity_val').textContent = op + '%';
-  for (const k of ['show_airports','show_weather','show_coastlines','show_sweep','show_map_underlay','custom_rings_enabled','online_auto_fallback','local_auto_launch_decoder','aiov2_sdr_control','aiov2_gps_control']) {
+  for (const k of ['show_airports','show_weather','show_coastlines','show_sweep','show_map_underlay','custom_rings_enabled','exclude_type_gnd','exclude_type_twr','exclude_type_custom1_enabled','exclude_type_custom2_enabled','online_auto_fallback','local_auto_launch_decoder','aiov2_sdr_control','aiov2_gps_control']) {
     const el = document.getElementById(k);
     if (el) el.checked = Boolean(cfg[k]);
   }
@@ -1873,7 +1927,7 @@ mapEl.addEventListener('wheel', e => {
 }, { passive: false });
 
 async function saveAll() {
-  for (const k of ['language','units','center_label','weather_icao','local_feed_type','local_json_url','local_beast_host','map_style','map_tile_dir','web_ui_host']) {
+  for (const k of ['language','units','center_label','weather_icao','local_feed_type','local_json_url','local_beast_host','map_style','map_tile_dir','exclude_type_custom1','exclude_type_custom2','web_ui_host']) {
     const el = document.getElementById(k);
     if (el) cfg[k] = el.value.trim();
   }
@@ -1892,7 +1946,7 @@ async function saveAll() {
     const v = parseFloat(document.getElementById('ring_' + (i + 1)).value);
     return Number.isFinite(v) && v > 0 ? v : d;
   });
-  for (const k of ['show_airports','show_weather','show_coastlines','show_sweep','show_map_underlay','custom_rings_enabled','online_auto_fallback','local_auto_launch_decoder','aiov2_sdr_control','aiov2_gps_control']) {
+  for (const k of ['show_airports','show_weather','show_coastlines','show_sweep','show_map_underlay','custom_rings_enabled','exclude_type_gnd','exclude_type_twr','exclude_type_custom1_enabled','exclude_type_custom2_enabled','online_auto_fallback','local_auto_launch_decoder','aiov2_sdr_control','aiov2_gps_control']) {
     const el = document.getElementById(k);
     if (el) el.checked = Boolean(el.checked);
     if (el) cfg[k] = el.checked;
@@ -2079,6 +2133,7 @@ class LocalWebConfigServer:
                             "language", "units", "mode", "online_source", "location_source",
                             "center_label", "weather_icao", "local_feed_type", "local_json_url",
                             "local_beast_host", "map_style", "map_tile_dir", "web_ui_host",
+                            "exclude_type_custom1", "exclude_type_custom2",
                         ):
                             if key in incoming and isinstance(incoming[key], str):
                                 next_cfg[key] = incoming[key].strip()
@@ -2097,6 +2152,12 @@ class LocalWebConfigServer:
                         next_cfg["weather_icao"] = re.sub(
                             r"[^A-Z0-9]", "", str(next_cfg.get("weather_icao", "")).upper()
                         )[:4]
+                        next_cfg["exclude_type_custom1"] = re.sub(
+                            r"[^A-Z0-9]", "", str(next_cfg.get("exclude_type_custom1", "")).upper()
+                        )[:8]
+                        next_cfg["exclude_type_custom2"] = re.sub(
+                            r"[^A-Z0-9]", "", str(next_cfg.get("exclude_type_custom2", "")).upper()
+                        )[:8]
                         if "font_size_offset" in incoming:
                             next_cfg["font_size_offset"] = max(
                                 0, min(4, int(incoming["font_size_offset"]))
@@ -2125,7 +2186,10 @@ class LocalWebConfigServer:
                             next_cfg["web_ui_port"] = max(1024, min(65535, int(incoming["web_ui_port"])))
                         for bkey in (
                             "show_airports", "show_weather", "show_coastlines", "show_sweep",
-                            "show_map_underlay", "custom_rings_enabled", "online_auto_fallback",
+                            "show_map_underlay", "custom_rings_enabled",
+                            "exclude_type_gnd", "exclude_type_twr",
+                            "exclude_type_custom1_enabled", "exclude_type_custom2_enabled",
+                            "online_auto_fallback",
                             "local_auto_launch_decoder", "aiov2_sdr_control", "aiov2_gps_control",
                         ):
                             if bkey in incoming:
@@ -2738,6 +2802,10 @@ class BeastTcpReader:
             ac.rssi_db = rssi
 
             if 1 <= tc <= 4:
+                cat_grp = {1: "D", 2: "C", 3: "B", 4: "A"}[tc]
+                cat_sub = me[0] & 0x07
+                if cat_sub > 0:
+                    ac.category = f"{cat_grp}{cat_sub}"
                 bits = int.from_bytes(me[1:7], "big")
                 chars = [ADS_B_CHARSET[(bits >> shift) & 0x3F] for shift in range(42, -1, -6)]
                 cs = "".join(chars).replace("#", "").strip()
@@ -4199,7 +4267,38 @@ class ConfigDialog(QDialog):
         g1.addWidget(btn_rings_1234, 10, 3)
         g1.addWidget(QLabel("Ring Radii:"), 11, 0)
         g1.addLayout(rings_grid, 11, 1, 1, 3)
-        g1.setRowStretch(12, 1)
+
+        # Exclude ICAO Types (GND/C1-C2, TWR/C3, Custom 1 & Custom 2)
+        self.excl_gnd_chk = QCheckBox("GND (C1/C2)")
+        self.excl_gnd_chk.setChecked(bool(cfg.get("exclude_type_gnd", False)))
+        self.excl_twr_chk = QCheckBox("TWR (C3)")
+        self.excl_twr_chk.setChecked(bool(cfg.get("exclude_type_twr", False)))
+
+        self.excl_c1_chk = QCheckBox("Custom 1:")
+        self.excl_c1_chk.setChecked(bool(cfg.get("exclude_type_custom1_enabled", False)))
+        self.excl_c1_edit = QLineEdit(str(cfg.get("exclude_type_custom1", "")))
+        self.excl_c1_edit.setMaxLength(8)
+        self.excl_c1_edit.setPlaceholderText("e.g. GLID")
+
+        self.excl_c2_chk = QCheckBox("Custom 2:")
+        self.excl_c2_chk.setChecked(bool(cfg.get("exclude_type_custom2_enabled", False)))
+        self.excl_c2_edit = QLineEdit(str(cfg.get("exclude_type_custom2", "")))
+        self.excl_c2_edit.setMaxLength(8)
+        self.excl_c2_edit.setPlaceholderText("e.g. EC35")
+
+        excl_box = QGridLayout()
+        excl_box.setHorizontalSpacing(8)
+        excl_box.setVerticalSpacing(4)
+        excl_box.addWidget(self.excl_gnd_chk, 0, 0, 1, 2)
+        excl_box.addWidget(self.excl_twr_chk, 0, 2, 1, 2)
+        excl_box.addWidget(self.excl_c1_chk, 1, 0)
+        excl_box.addWidget(self.excl_c1_edit, 1, 1)
+        excl_box.addWidget(self.excl_c2_chk, 1, 2)
+        excl_box.addWidget(self.excl_c2_edit, 1, 3)
+
+        g1.addWidget(QLabel("Exclude ICAO Types:"), 12, 0, Qt.AlignmentFlag.AlignTop)
+        g1.addLayout(excl_box, 12, 1, 1, 3)
+        g1.setRowStretch(13, 1)
         tab_station_scroll.setWidget(tab_station)
         tabs.addTab(tab_station_scroll, "General & Map")
 
@@ -4707,6 +4806,12 @@ class ConfigDialog(QDialog):
         out["map_tile_dir"] = self.map_tile_dir_edit.text().strip() or str(DEFAULT_TILE_DIR)
         out["custom_rings_enabled"] = self.custom_rings_chk.isChecked()
         out["custom_rings"] = sanitize_custom_rings([sp.value() for sp in self.ring_spins])
+        out["exclude_type_gnd"] = self.excl_gnd_chk.isChecked()
+        out["exclude_type_twr"] = self.excl_twr_chk.isChecked()
+        out["exclude_type_custom1_enabled"] = self.excl_c1_chk.isChecked()
+        out["exclude_type_custom1"] = re.sub(r"[^A-Z0-9]", "", self.excl_c1_edit.text().upper())[:8]
+        out["exclude_type_custom2_enabled"] = self.excl_c2_chk.isChecked()
+        out["exclude_type_custom2"] = re.sub(r"[^A-Z0-9]", "", self.excl_c2_edit.text().upper())[:8]
         out["web_ui_enabled"] = self.web_chk.isChecked()
         out["web_ui_host"] = str(self.web_host_combo.currentData() or "127.0.0.1")
         out["web_ui_port"] = self.web_port_spin.value()
@@ -5425,6 +5530,7 @@ class MainWindow(QMainWindow):
             sqk = str(item.get("squawk") or "").strip()
             reg = str(item.get("r") or item.get("reg") or "").strip()
             ac_type = str(item.get("t") or item.get("type") or "").strip()
+            cat = str(item.get("category") or "").strip().upper()
             rssi = item.get("rssi")
             dist, brg = compute_distance_bearing(c_lat, c_lon, float(lat), float(lon))
 
@@ -5443,6 +5549,7 @@ class MainWindow(QMainWindow):
                     distance_nm=dist, bearing_deg=brg,
                     last_seen=now - float(item.get("seen_pos") or 0.0),
                     source=src, rssi_db=float(rssi) if isinstance(rssi, (int, float)) else None,
+                    category=cat,
                     trail=trail[:-1],
                 )
             )
@@ -5644,7 +5751,11 @@ class MainWindow(QMainWindow):
 
     def _refresh_views(self) -> None:
         rng = effective_range_nm(self.cfg)
-        vis = [ac for ac in self.aircraft_all if ac.distance_nm <= rng * 1.02]
+        vis = [
+            ac
+            for ac in self.aircraft_all
+            if ac.distance_nm <= rng * 1.02 and not is_aircraft_excluded(ac, self.cfg)
+        ]
         key_fn = {
             "distance": lambda a: a.distance_nm,
             "altitude": lambda a: a.alt_ft,
