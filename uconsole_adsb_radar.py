@@ -52,12 +52,15 @@ from PyQt6.QtCore import (
     QRectF,
     Qt,
     QTimer,
+    QUrl,
     pyqtSignal,
 )
 from PyQt6.QtGui import (
     QBrush,
     QColor,
+    QDesktopServices,
     QFont,
+    QFontMetrics,
     QImage,
     QKeyEvent,
     QPainter,
@@ -1206,6 +1209,7 @@ WEB_UI_HTML = r"""<!doctype html>
   <button type="button" class="nav-btn" data-sec="airports" onclick="showSec('airports')">Custom Airport &amp; Runway</button>
   <button type="button" class="nav-btn" data-sec="sources" onclick="showSec('sources')">Data Sources</button>
   <button type="button" class="nav-btn" data-sec="location" onclick="showSec('location')">Location</button>
+  <button type="button" class="nav-btn" data-sec="tip" onclick="showSec('tip')">Give tip</button>
   <div class="side-foot">
     uConsole CM5 + AIO v2<br/>
     <a href="https://github.com/MajorFinding/uconsole-adsb-radar" target="_blank" rel="noreferrer">MajorFinding/uconsole-adsb-radar</a>
@@ -1474,6 +1478,23 @@ WEB_UI_HTML = r"""<!doctype html>
         </div>
       </div>
     </section>
+
+    <!-- SECTION 5: GIVE TIP -->
+    <section id="sec-tip" class="section">
+      <div class="panel" style="max-width:640px;">
+        <h2>Give tip</h2>
+        <p style="color:var(--text);font-size:14px;line-height:1.6;margin:0 0 14px 0;">
+          If you enjoy using <b>uConsole ADS-B Radar</b> and find it useful, you can support the creator with a small tip on Ko-fi. Thank you!
+        </p>
+        <p style="color:var(--muted);font-size:13px;line-height:1.5;margin:0 0 18px 0;">
+          Wenn dir die App gefällt, kannst du dem Ersteller gerne ein Trinkgeld über Ko-fi geben. Vielen Dank!
+        </p>
+        <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
+          <a href="https://ko-fi.com/majorfinding" target="_blank" rel="noopener noreferrer" class="btn-primary" style="display:inline-block;text-decoration:none;">Support on Ko-fi</a>
+          <a href="https://ko-fi.com/majorfinding" target="_blank" rel="noopener noreferrer" style="color:var(--accent);font-family:ui-monospace,monospace;font-size:13px;">https://ko-fi.com/majorfinding</a>
+        </div>
+      </div>
+    </section>
   </div>
 </main>
 
@@ -1484,6 +1505,7 @@ const SEC_META = {
   airports: ['Custom Airport & Runway', 'Search airports with runways by city or ICAO, or manage custom entries saved in config.json.'],
   sources: ['Data Sources', 'Choose your live online ADS-B feed or local AIO v2 SDR receiver (Zero-Autostart).'],
   location: ['Radar Centre & Startup Range', 'Pick coordinates on OpenStreetMap, read uConsole GPS, or search an airport or city.'],
+  tip: ['Give tip', 'Support the creator of uConsole ADS-B Radar on Ko-fi.'],
 };
 
 function showSec(id) {
@@ -4386,6 +4408,47 @@ class ConfigDialog(QDialog):
 
         tabs.addTab(tab_gps, "GPS")
 
+        # Tab 5: Give tip (Ko-fi support)
+        tab_tip = QWidget()
+        v_tip = QVBoxLayout(tab_tip)
+        v_tip.setContentsMargins(16, 16, 16, 16)
+        v_tip.setSpacing(12)
+
+        lbl_tip_hdr = QLabel("<b>Support uConsole ADS-B Radar</b>")
+        lbl_tip_hdr.setStyleSheet("font-size:13pt;")
+        v_tip.addWidget(lbl_tip_hdr)
+
+        tip_lang = str(cfg.get("language", "en"))
+        tip_msg = (
+            "Wenn dir uConsole ADS-B Radar gefällt und nützlich ist, kannst du dem Ersteller "
+            "gerne ein kleines Trinkgeld über Ko-fi geben. Vielen Dank!"
+            if tip_lang == "de"
+            else "If you enjoy using uConsole ADS-B Radar and find it useful, you can support the "
+            "creator with a small tip on Ko-fi. Thank you!"
+        )
+        lbl_tip_body = QLabel(tip_msg)
+        lbl_tip_body.setWordWrap(True)
+        lbl_tip_body.setStyleSheet("font-size:10.5pt;")
+        v_tip.addWidget(lbl_tip_body)
+
+        lbl_tip_link = QLabel(
+            '<a href="https://ko-fi.com/majorfinding" style="color:#38BDF8;">https://ko-fi.com/majorfinding</a>'
+        )
+        lbl_tip_link.setOpenExternalLinks(True)
+        lbl_tip_link.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        lbl_tip_link.setStyleSheet("font-size:11pt;")
+        v_tip.addWidget(lbl_tip_link)
+
+        btn_kofi = QPushButton("Open Ko-fi (ko-fi.com/majorfinding)")
+        btn_kofi.setMaximumWidth(320)
+        btn_kofi.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl("https://ko-fi.com/majorfinding"))
+        )
+        v_tip.addWidget(btn_kofi)
+        v_tip.addStretch(1)
+
+        tabs.addTab(tab_tip, "Give tip")
+
         root.addWidget(tabs)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
@@ -4662,6 +4725,8 @@ class MainWindow(QMainWindow):
         self.aircraft_all: List[Aircraft] = []
         self.aircraft_visible: List[Aircraft] = []
         self.trail_cache: Dict[str, List[Tuple[float, float]]] = {}
+        self._hex_meta_cache: Dict[str, Tuple[str, str]] = {}
+        self._hex_lookup_inflight: set[str] = set()
         self.selected_icao: Optional[str] = None
         self.sort_key: str = "distance"
         self.sort_asc: bool = True
@@ -4878,16 +4943,33 @@ class MainWindow(QMainWindow):
                     pen_color = fg
                 else:
                     pen_color = QColor(t_pal["text_primary"])
-                painter.setPen(pen_color)
                 painter.setFont(option.font)
                 col_idx = index.column()
                 if col_idx == 0:
                     rect = option.rect.adjusted(5, 0, -2, 0)
+                    painter.setClipRect(rect)
+                    cs_color = QColor(t_pal["text_primary"] if is_sel else t_pal["text_secondary"])
+                    painter.setPen(cs_color)
                     align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+                    painter.drawText(rect, align, text)
+                    ac_type = str(index.data(Qt.ItemDataRole.UserRole + 1) or "").strip()
+                    if ac_type:
+                        cs_w = QFontMetrics(option.font).horizontalAdvance(text)
+                        type_rect = rect.adjusted(cs_w + 5, 0, 0, 0)
+                        if type_rect.width() > 8:
+                            type_font = QFont(option.font)
+                            base_sz = type_font.pointSizeF()
+                            if base_sz > 0:
+                                type_font.setPointSizeF(max(7.0, base_sz - 2.0))
+                            type_font.setBold(False)
+                            painter.setFont(type_font)
+                            painter.setPen(QColor(t_pal["text_muted"]))
+                            painter.drawText(type_rect, align, ac_type)
                 else:
+                    painter.setPen(pen_color)
                     rect = option.rect.adjusted(0, 0, -8, 0)
                     align = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-                painter.drawText(rect, align, text)
+                    painter.drawText(rect, align, text)
                 painter.restore()
 
         self._tbl_delegate = _RadarTableDelegate(self.table)
@@ -5341,8 +5423,8 @@ class MainWindow(QMainWindow):
             hdg = float(item.get("track") or item.get("true_heading") or 0.0)
             vr = int(float(item.get("baro_rate") or item.get("geom_rate") or 0))
             sqk = str(item.get("squawk") or "").strip()
-            reg = str(item.get("r") or "").strip()
-            ac_type = str(item.get("t") or "").strip()
+            reg = str(item.get("r") or item.get("reg") or "").strip()
+            ac_type = str(item.get("t") or item.get("type") or "").strip()
             rssi = item.get("rssi")
             dist, brg = compute_distance_bearing(c_lat, c_lon, float(lat), float(lon))
 
@@ -5415,12 +5497,60 @@ class MainWindow(QMainWindow):
         self._refresh_views()
 
     def _on_data_ready(self, items: List[Aircraft], notice: str) -> None:
+        missing_icaos: List[str] = []
+        for ac in items:
+            if ac.aircraft_type or ac.registration:
+                prev_t, prev_r = self._hex_meta_cache.get(ac.icao, ("", ""))
+                self._hex_meta_cache[ac.icao] = (ac.aircraft_type or prev_t, ac.registration or prev_r)
+            cached = self._hex_meta_cache.get(ac.icao)
+            if cached:
+                if not ac.aircraft_type and cached[0]:
+                    ac.aircraft_type = cached[0]
+                if not ac.registration and cached[1]:
+                    ac.registration = cached[1]
+            elif (
+                not ac.aircraft_type
+                and ac.icao
+                and ac.icao not in self._hex_lookup_inflight
+                and len(missing_icaos) < 4
+            ):
+                missing_icaos.append(ac.icao)
+
+        if missing_icaos:
+            self._enrich_missing_types_async(missing_icaos)
+
         self.aircraft_all = items
         if self.follow_active:
             self._apply_follow_center()
         self.scope.last_update_ts = time.time()
         self._set_notice(notice)
         self._refresh_views()
+
+    def _enrich_missing_types_async(self, icaos: List[str]) -> None:
+        for code in icaos:
+            self._hex_lookup_inflight.add(code)
+
+        def _worker() -> None:
+            for code in icaos:
+                ac_type = ""
+                reg = ""
+                try:
+                    data = fetch_json_url(
+                        f"https://hexdb.io/api/v1/aircraft/{urllib.parse.quote(code)}",
+                        timeout=2.5,
+                    )
+                    if isinstance(data, dict):
+                        ac_type = str(data.get("ICAOTypeCode") or "").strip()
+                        reg = str(data.get("Registration") or "").strip()
+                except Exception:
+                    pass
+                self._hex_meta_cache[code] = (ac_type, reg)
+                self._hex_lookup_inflight.discard(code)
+            if len(self._hex_meta_cache) > 1200:
+                for old_k in list(self._hex_meta_cache.keys())[:400]:
+                    self._hex_meta_cache.pop(old_k, None)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _on_fetch_error(self, msg: str) -> None:
         self._set_notice(msg)
@@ -5548,11 +5678,7 @@ class MainWindow(QMainWindow):
         for row, ac in enumerate(self.aircraft_visible):
             if ac.icao == self.selected_icao:
                 sel_row = row
-            cs_txt = (
-                (ac.callsign or ac.icao)
-                if pt >= 4
-                else f"{ac.callsign or ac.icao} {ac.aircraft_type}".strip()
-            )
+            cs_txt = (ac.callsign or ac.icao).strip()
             if metric:
                 alt_txt = f"{int(round(ac.alt_ft * FT_TO_M))}m"
                 spd_txt = f"{int(round(ac.speed_kt * KT_TO_KMH))}"
@@ -5573,7 +5699,9 @@ class MainWindow(QMainWindow):
             vals = [cs_txt, alt_txt, spd_txt, dst_txt, hdg_txt, vs_txt]
             for col, text in enumerate(vals):
                 item = QTableWidgetItem(text)
-                if col > 0:
+                if col == 0:
+                    item.setData(Qt.ItemDataRole.UserRole + 1, ac.aircraft_type or "")
+                else:
                     item.setTextAlignment(
                         Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
                     )
@@ -5614,8 +5742,7 @@ class MainWindow(QMainWindow):
         )
         extra = " · ".join(x for x in (ac.aircraft_type, ac.registration) if x)
         self.lbl_det_title.setText(
-            f"<b style='font-size:{title_pt}pt;color:{t['accent']}'>{ac.callsign or ac.icao}</b>  "
-            f"<span style='color:{t['text_secondary']}'>{ac.icao}</span>"
+            f"<b style='font-size:{title_pt}pt;color:{t['accent']}'>{ac.callsign or ac.icao}</b>"
             + (f"  <span style='color:{t['text_muted']}'>{extra}</span>" if extra else "")
         )
 
