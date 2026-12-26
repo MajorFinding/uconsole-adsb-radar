@@ -92,6 +92,7 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QSpinBox,
+    QStyle,
     QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
@@ -3209,6 +3210,7 @@ class RadarScopeWidget(QWidget):
 
     aircraft_selected = pyqtSignal(str)
     zoom_requested = pyqtSignal(int)
+    center_panned = pyqtSignal(float, float, bool)
 
     SCOPE_W = 700
     SCOPE_H = 720
@@ -3229,6 +3231,11 @@ class RadarScopeWidget(QWidget):
         self.tile_provider = tile_provider
         self._tile_pixmaps: Dict[Tuple[str, int, int, int], Optional[QPixmap]] = {}
         self._tile_pending: set = set()
+        self._panning: bool = False
+        self._pan_start_x: float = 0.0
+        self._pan_start_y: float = 0.0
+        self._pan_start_lat: float = 50.0379
+        self._pan_start_lon: float = 8.5622
 
         self.aircraft: List[Aircraft] = []
         self.airports: List[Dict[str, Any]] = default_airports()
@@ -3395,6 +3402,16 @@ class RadarScopeWidget(QWidget):
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
         pos = event.position()
         px, py = pos.x(), pos.y()
+        if event.button() == Qt.MouseButton.RightButton:
+            self._panning = True
+            self._pan_start_x = px
+            self._pan_start_y = py
+            self._pan_start_lat = self.center_lat
+            self._pan_start_lon = self.center_lon
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            return
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
         best_icao = None
         best_d = 26.0
         for ac in self.aircraft:
@@ -3411,6 +3428,17 @@ class RadarScopeWidget(QWidget):
 
     def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
         pos = event.position()
+        if self._panning and (event.buttons() & Qt.MouseButton.RightButton):
+            dx_px = pos.x() - self._pan_start_x
+            dy_px = pos.y() - self._pan_start_y
+            nm_per_px = float(self.range_nm) / self.RADIUS
+            d_lat = (dy_px * nm_per_px) / 60.0
+            cos_lat = max(0.15, math.cos(math.radians(self._pan_start_lat)))
+            d_lon = -(dx_px * nm_per_px) / (60.0 * cos_lat)
+            new_lat = max(-85.0, min(85.0, self._pan_start_lat + d_lat))
+            new_lon = ((self._pan_start_lon + d_lon + 180.0) % 360.0) - 180.0
+            self.center_panned.emit(new_lat, new_lon, False)
+            return
         dx = pos.x() - self.CX
         dy = self.CY - pos.y()
         dist_px = math.hypot(dx, dy)
@@ -3422,6 +3450,14 @@ class RadarScopeWidget(QWidget):
             self.cursor_info = None
         if not self.show_sweep:
             self.update()
+
+    def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.RightButton and self._panning:
+            self._panning = False
+            self.setCursor(Qt.CursorShape.CrossCursor)
+            self.center_panned.emit(self.center_lat, self.center_lon, True)
+            return
+        super().mouseReleaseEvent(event)
 
     def leaveEvent(self, event: QEvent) -> None:  # type: ignore[override]
         self.cursor_info = None
@@ -3754,18 +3790,22 @@ class AircraftDetailsDialog(QDialog):
         self.language = language
         s = UI_STRINGS.get(language, UI_STRINGS["en"])
         self.setWindowTitle(f"{ac.callsign or ac.icao} — Planespotters.net")
-        self.resize(660, 560)
-        self.setMaximumSize(960, 680)
+        self.resize(575, 515)
+        self.setMaximumSize(900, 680)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(12, 10, 12, 12)
-        root.setSpacing(8)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(7)
 
-        # Header (native window manager close button & Esc close the popup)
+        # Header: Callsign | SQK (left of HEX) | HEX | Planespotters button
         hdr = QHBoxLayout()
         hdr.setSpacing(10)
+        emg = ac.squawk in ("7700", "7600", "7500")
+        sqk_col = theme["alert"] if emg else theme["text_secondary"]
+        sqk_prefix = s["emg_sqk"] if emg else "SQK "
         title_lbl = QLabel(
             f"<b style='font-size:14pt;color:{theme['accent']}'>{ac.callsign or ac.icao}</b>  "
+            f"<b style='color:{sqk_col}'>{sqk_prefix}{ac.squawk or '----'}</b>  "
             f"<span style='color:{theme['text_secondary']}'>HEX {ac.icao}</span>"
         )
         self.btn_open_ps = QPushButton(s["det_open_ps"])
@@ -3780,10 +3820,10 @@ class AircraftDetailsDialog(QDialog):
         # Photo area (RAM-only QPixmap)
         self.lbl_photo = QLabel(s["det_loading"])
         self.lbl_photo.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_photo.setMinimumHeight(210)
+        self.lbl_photo.setMinimumHeight(195)
         self.lbl_photo.setStyleSheet(
             f"background-color:{theme['bg_canvas']};border:1px solid {theme['border']};"
-            f"color:{theme['text_muted']};padding:8px;"
+            f"color:{theme['text_muted']};padding:6px;"
         )
         root.addWidget(self.lbl_photo)
 
@@ -3791,50 +3831,57 @@ class AircraftDetailsDialog(QDialog):
         self.lbl_credit.setStyleSheet(f"color:{theme['text_muted']};font-size:9pt;")
         root.addWidget(self.lbl_credit)
 
-        # Metadata & live telemetry grid (Squawk removed; dedicated 3-line Route block; +2pt data values)
+        # Two balanced columns:
+        # Left column: Operator / Airline (top) + 3-line Route (below) — never squished by long airline names
+        # Right column: Aircraft Type (top) + Manufacturer (middle) + Registration (under Manufacturer)
         info_frame = QFrame()
         info_frame.setStyleSheet(
             f"background-color:{theme['bg_panel_alt']};border:1px solid {theme['border']};padding:8px;"
         )
-        grid = QGridLayout(info_frame)
-        grid.setHorizontalSpacing(14)
-        grid.setVerticalSpacing(8)
+        cols = QHBoxLayout(info_frame)
+        cols.setContentsMargins(10, 8, 10, 8)
+        cols.setSpacing(16)
+
+        left_col = QVBoxLayout()
+        left_col.setSpacing(8)
+        right_col = QVBoxLayout()
+        right_col.setSpacing(8)
+
         self._info_labels: Dict[str, QLabel] = {}
-        fields = [
-            ("reg", "Registration", ac.registration or "—"),
-            ("type", "Aircraft Type", ac.aircraft_type or "—"),
-            ("operator", "Operator / Airline", "—"),
-            ("mfr", "Manufacturer", "—"),
-        ]
-        for idx, (key, cap, val) in enumerate(fields):
-            r, c = divmod(idx, 2)
+
+        def _make_field(key: str, cap: str, val: str) -> QVBoxLayout:
             c_lbl = QLabel(cap.upper())
-            c_lbl.setStyleSheet(f"color:{theme['text_muted']};font-size:9pt;border:none;")
+            c_lbl.setStyleSheet(f"color:{theme['text_muted']};font-size:9pt;border:none;padding:0;")
             v_lbl = QLabel(val)
-            v_lbl.setStyleSheet(f"color:{theme['text_primary']};font-weight:700;font-size:12.5pt;border:none;")
+            v_lbl.setStyleSheet(
+                f"color:{theme['text_primary']};font-weight:700;font-size:12.5pt;border:none;padding:0;"
+            )
             v_lbl.setWordWrap(True)
+            v_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
             box = QVBoxLayout()
             box.setSpacing(1)
             box.addWidget(c_lbl)
             box.addWidget(v_lbl)
-            grid.addLayout(box, r, c)
             self._info_labels[key] = v_lbl
+            return box
 
-        # Full-width 3-line Route section: ICAO / IATA / Cities (+2pt data values)
+        # Left column: Operator / Airline + 3-line Route
+        left_col.addLayout(_make_field("operator", "Operator / Airline", "—"))
+
         route_cap = QLabel("ROUTE (ICAO · IATA · CITIES)")
-        route_cap.setStyleSheet(f"color:{theme['text_muted']};font-size:9pt;border:none;")
+        route_cap.setStyleSheet(f"color:{theme['text_muted']};font-size:9pt;border:none;padding:0;")
         self.lbl_route_icao = QLabel("—")
         self.lbl_route_icao.setStyleSheet(
-            f"color:{theme['text_primary']};font-weight:700;font-size:12.5pt;border:none;"
+            f"color:{theme['text_primary']};font-weight:700;font-size:12.5pt;border:none;padding:0;"
         )
         self.lbl_route_iata = QLabel("")
         self.lbl_route_iata.setStyleSheet(
-            f"color:{theme['accent']};font-weight:700;font-size:12pt;border:none;"
+            f"color:{theme['accent']};font-weight:700;font-size:12pt;border:none;padding:0;"
         )
         self.lbl_route_iata.setVisible(False)
         self.lbl_route_cities = QLabel("")
         self.lbl_route_cities.setStyleSheet(
-            f"color:{theme['text_secondary']};font-weight:500;font-size:11.5pt;border:none;"
+            f"color:{theme['text_secondary']};font-weight:500;font-size:11.5pt;border:none;padding:0;"
         )
         self.lbl_route_cities.setWordWrap(True)
         self.lbl_route_cities.setVisible(False)
@@ -3844,20 +3891,36 @@ class AircraftDetailsDialog(QDialog):
         route_box.addWidget(self.lbl_route_icao)
         route_box.addWidget(self.lbl_route_iata)
         route_box.addWidget(self.lbl_route_cities)
-        grid.addLayout(route_box, 2, 0, 1, 2)
+        left_col.addLayout(route_box)
+        left_col.addStretch(1)
+
+        # Right column: Aircraft Type, Manufacturer, Registration (under Manufacturer)
+        right_col.addLayout(_make_field("type", "Aircraft Type", ac.aircraft_type or "—"))
+        right_col.addLayout(_make_field("mfr", "Manufacturer", "—"))
+        right_col.addLayout(_make_field("reg", "Registration", ac.registration or "—"))
+        right_col.addStretch(1)
+
+        cols.addLayout(left_col, stretch=3)
+        cols.addLayout(right_col, stretch=2)
         root.addWidget(info_frame)
 
-        # Live telemetry footer
+        # Live telemetry footer: strictly 2 lines (single break before V/S)
         metric = units == "metric"
         alt_s = f"{int(round(ac.alt_ft * FT_TO_M))} m" if metric else (f"FL{int(round(ac.alt_ft / 100)):03d}" if ac.alt_ft >= 10000 else f"{ac.alt_ft} ft")
         spd_s = f"{int(round(ac.speed_kt * KT_TO_KMH))} km/h" if metric else f"{int(round(ac.speed_kt))} kt"
         dst_s = f"{ac.distance_nm * NM_TO_KM:.1f} km" if metric else f"{ac.distance_nm:.1f} NM"
+        if metric:
+            vr_ms = ac.vertical_rate_fpm * 0.00508
+            vr_s = f"{'+' if vr_ms > 0.05 else ''}{vr_ms:.1f} m/s"
+        else:
+            vr_s = f"{'+' if ac.vertical_rate_fpm > 0 else ''}{ac.vertical_rate_fpm} fpm"
         telem = QLabel(
-            f"ALT: <b>{alt_s}</b>  ·  SPD: <b>{spd_s}</b>  ·  HDG: <b>{int(round(ac.heading_deg)):03d}°</b>  ·  "
-            f"DIST: <b>{dst_s}</b>  ·  POS: {format_coord(ac.lat, 'N', 'S')} {format_coord(ac.lon, 'E', 'W')}"
+            f"ALT: <b>{alt_s}</b> · SPD: <b>{spd_s}</b> · HDG: <b>{int(round(ac.heading_deg)):03d}°</b> · "
+            f"DIST: <b>{dst_s}</b><br/>"
+            f"V/S: <b>{vr_s}</b> · POS: <b>{format_coord(ac.lat, 'N', 'S')} {format_coord(ac.lon, 'E', 'W')}</b>"
         )
-        telem.setStyleSheet(f"color:{theme['text_secondary']};font-size:11pt;")
-        telem.setWordWrap(True)
+        telem.setStyleSheet(f"color:{theme['text_secondary']};font-size:10pt;")
+        telem.setWordWrap(False)
         root.addWidget(telem)
 
         self.details_loaded.connect(self._on_details_loaded)
@@ -3891,8 +3954,8 @@ class AircraftDetailsDialog(QDialog):
             pix = QPixmap()
             if pix.loadFromData(img_bytes):
                 scaled = pix.scaled(
-                    580,
-                    240,
+                    540,
+                    215,
                     Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation,
                 )
@@ -4606,6 +4669,7 @@ class MainWindow(QMainWindow):
             str(self.cfg.get("location_source", "")) == "gps"
             or str(self.cfg.get("center_label", "")) == "GPS Position"
         )
+        self.follow_active: bool = False
         self.status_notice: str = ""
         self.sdr_rail_on: bool = False
         self.weather_data: Optional[Dict[str, Any]] = None
@@ -4676,6 +4740,7 @@ class MainWindow(QMainWindow):
 
     def _apply_external_config(self, next_cfg: Dict[str, Any]) -> None:
         self.cfg = next_cfg
+        self.follow_active = False
         self.gps_active = (
             str(self.cfg.get("location_source", "")) == "gps"
             or str(self.cfg.get("center_label", "")) == "GPS Position"
@@ -4704,6 +4769,7 @@ class MainWindow(QMainWindow):
         self.scope.on_tile_loaded_cb = lambda: self.signals.tile_ready.emit()
         self.scope.aircraft_selected.connect(self._select_aircraft)
         self.scope.zoom_requested.connect(self._step_range)
+        self.scope.center_panned.connect(self._on_scope_panned)
         h_layout.addWidget(self.scope)
 
         self.sidebar = QWidget()
@@ -4792,15 +4858,40 @@ class MainWindow(QMainWindow):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setShowGrid(False)
         self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        # Align Callsign column flush with the detail panel callsign below (12px from left edge)
-        class _CallsignLeftPadDelegate(QStyledItemDelegate):
-            def paint(self, painter, option, index) -> None:  # type: ignore[override]
-                opt = option
-                opt.rect = opt.rect.adjusted(9, 0, -2, 0)
-                super().paint(painter, opt, index)
+        # Pixel-exact custom cell delegate:
+        # Col 0 (CALLSIGN): 5px left inset, left-aligned (matching CALLSIGN header)
+        # Cols 1-5 (ALT..V/S): shifted 4px left (8px right inset vs 4px header padding)
+        main_win = self
 
-        self._cs_delegate = _CallsignLeftPadDelegate(self.table)
-        self.table.setItemDelegateForColumn(0, self._cs_delegate)
+        class _RadarTableDelegate(QStyledItemDelegate):
+            def paint(self, painter, option, index) -> None:  # type: ignore[override]
+                t_pal = THEMES.get(main_win.cfg["theme"], THEMES["atc-green"])
+                is_sel = bool(option.state & QStyle.StateFlag.State_Selected)
+                painter.save()
+                bg = QColor(t_pal["bg_selected"] if is_sel else t_pal["bg_panel"])
+                painter.fillRect(option.rect, bg)
+                text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+                fg = index.data(Qt.ItemDataRole.ForegroundRole)
+                if isinstance(fg, QBrush):
+                    pen_color = fg.color()
+                elif isinstance(fg, QColor):
+                    pen_color = fg
+                else:
+                    pen_color = QColor(t_pal["text_primary"])
+                painter.setPen(pen_color)
+                painter.setFont(option.font)
+                col_idx = index.column()
+                if col_idx == 0:
+                    rect = option.rect.adjusted(5, 0, -2, 0)
+                    align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+                else:
+                    rect = option.rect.adjusted(0, 0, -8, 0)
+                    align = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                painter.drawText(rect, align, text)
+                painter.restore()
+
+        self._tbl_delegate = _RadarTableDelegate(self.table)
+        self.table.setItemDelegate(self._tbl_delegate)
         hdr = self.table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for col in (1, 2, 3, 4, 5):
@@ -4818,19 +4909,19 @@ class MainWindow(QMainWindow):
         dl.setSpacing(4)
 
         hdr_row = QHBoxLayout()
-        hdr_row.setSpacing(8)
+        hdr_row.setSpacing(6)
         self.lbl_det_title = QLabel()
         self.btn_det_details = QPushButton("Details")
         self.btn_det_details.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_det_details.setVisible(False)
         self.btn_det_details.clicked.connect(self._open_aircraft_details)
-        self.lbl_det_squawk = QLabel("")
-        self.lbl_det_squawk.setAlignment(
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-        )
+        self.btn_det_follow = QPushButton("Follow")
+        self.btn_det_follow.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_det_follow.setVisible(False)
+        self.btn_det_follow.clicked.connect(self._toggle_follow)
         hdr_row.addWidget(self.lbl_det_title, stretch=1)
         hdr_row.addWidget(self.btn_det_details)
-        hdr_row.addWidget(self.lbl_det_squawk)
+        hdr_row.addWidget(self.btn_det_follow)
         dl.addLayout(hdr_row)
 
         grid = QGridLayout()
@@ -4930,9 +5021,6 @@ class MainWindow(QMainWindow):
                 border-bottom: 1px solid {t['border_strong']};
                 font-size: {tbl_pt}pt;
             }}
-            QTableWidget::item {{
-                padding-right: 4px;
-            }}
             QHeaderView::section {{
                 background-color: {t['bg_panel_alt']};
                 color: {t['text_muted']};
@@ -4943,7 +5031,8 @@ class MainWindow(QMainWindow):
                 font-weight: 700;
             }}
             QHeaderView::section:first {{
-                padding-left: 12px;
+                padding-left: 5px;
+                text-align: left;
             }}
             QLabel#wxMain {{ color: {t['text_primary']}; font-size: {wx_pt}pt; }}
             QLabel#wxRaw {{ color: {t['text_muted']}; font-size: {wx_raw_pt}pt; }}
@@ -5277,8 +5366,58 @@ class MainWindow(QMainWindow):
             )
         return out
 
+    def _recompute_aircraft_distances(self, c_lat: float, c_lon: float) -> None:
+        for ac in self.aircraft_all:
+            ac.distance_nm, ac.bearing_deg = compute_distance_bearing(c_lat, c_lon, ac.lat, ac.lon)
+
+    def _apply_follow_center(self) -> None:
+        if not self.follow_active or not self.selected_icao:
+            return
+        ac = next((a for a in self.aircraft_all if a.icao == self.selected_icao), None)
+        if ac is None:
+            return
+        self.cfg["center_lat"] = ac.lat
+        self.cfg["center_lon"] = ac.lon
+        self.scope.center_lat = ac.lat
+        self.scope.center_lon = ac.lon
+        self.scope.center_label = f"FLW {ac.callsign or ac.icao}"[:16]
+        self.beast.update_reference(ac.lat, ac.lon)
+        self._recompute_aircraft_distances(ac.lat, ac.lon)
+
+    def _toggle_follow(self) -> None:
+        if not self.selected_icao:
+            return
+        self.follow_active = not self.follow_active
+        if self.follow_active:
+            self.gps_active = False
+            self._apply_follow_center()
+            self._refresh_views()
+        else:
+            self._sync_scope_settings()
+            self._refresh_detail_panel()
+
+    def _on_scope_panned(self, lat: float, lon: float, finished: bool) -> None:
+        self.follow_active = False
+        self.gps_active = False
+        self.cfg["center_lat"] = lat
+        self.cfg["center_lon"] = lon
+        self.cfg["center_label"] = "CUSTOM"
+        self.cfg["location_source"] = "manual"
+        self.scope.center_lat = lat
+        self.scope.center_lon = lon
+        self.scope.center_label = "CUSTOM"
+        self._recompute_aircraft_distances(lat, lon)
+        if finished:
+            save_config(self.cfg)
+            self.beast.update_reference(lat, lon)
+            self._poll_data()
+            self._poll_weather()
+        self._refresh_views()
+
     def _on_data_ready(self, items: List[Aircraft], notice: str) -> None:
         self.aircraft_all = items
+        if self.follow_active:
+            self._apply_follow_center()
         self.scope.last_update_ts = time.time()
         self._set_notice(notice)
         self._refresh_views()
@@ -5304,11 +5443,13 @@ class MainWindow(QMainWindow):
         self.lbl_status_left.setText(
             f"<b style='color:{t['accent']}'>{mode_map[self.cfg['mode']]}</b> · {rng_s} · {len(self.aircraft_visible)}/{len(self.aircraft_all)}"
         )
-        loc_s = (
-            "GPS Position"
-            if self.gps_active or str(self.cfg.get("location_source", "")) == "gps"
-            else format_airport_display_code(str(self.cfg["center_label"]), self.cfg.get("airports"))
-        )
+        if self.follow_active and self.selected_icao:
+            sel_ac = next((a for a in self.aircraft_all if a.icao == self.selected_icao), None)
+            loc_s = f"FLW {(sel_ac.callsign or sel_ac.icao) if sel_ac else self.selected_icao}"
+        elif self.gps_active or str(self.cfg.get("location_source", "")) == "gps":
+            loc_s = "GPS Position"
+        else:
+            loc_s = format_airport_display_code(str(self.cfg["center_label"]), self.cfg.get("airports"))
         sdr_s = s["sdr_on"] if self.sdr_rail_on else s["sdr_off"]
         self.lbl_status_right.setText(f"{loc_s} · {sdr_s}")
 
@@ -5340,6 +5481,12 @@ class MainWindow(QMainWindow):
         self.btn_det_details.setStyleSheet(
             f"background-color:{t['bg_panel']};color:{t['accent']};border:1px solid {t['accent']};padding:2px 8px;"
         )
+        self.btn_det_follow.setText("Follow")
+        self.btn_det_follow.setStyleSheet(
+            f"background-color:{t['bg_selected']};color:{t['accent']};border:1px solid {t['accent']};padding:2px 8px;"
+            if self.follow_active
+            else f"background-color:{t['bg_panel']};color:{t['text_secondary']};border:1px solid {t['border']};padding:2px 8px;"
+        )
 
         self.table.setHorizontalHeaderLabels(
             [
@@ -5351,6 +5498,13 @@ class MainWindow(QMainWindow):
                 "V/S",
             ]
         )
+        hdr0 = self.table.horizontalHeaderItem(0)
+        if hdr0 is not None:
+            hdr0.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        for col_i in range(1, 6):
+            hdri = self.table.horizontalHeaderItem(col_i)
+            if hdri is not None:
+                hdri.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         for key, str_key in (
             ("alt", "det_alt"), ("spd", "det_spd"), ("hdg", "det_hdg"), ("vr", "det_vr"),
             ("dist", "det_dist"), ("brg", "det_brg"), ("pos", "det_pos"),
@@ -5446,23 +5600,23 @@ class MainWindow(QMainWindow):
         if not ac:
             self.lbl_det_title.setText(s["no_target"])
             self.btn_det_details.setVisible(False)
-            self.lbl_det_squawk.setText("")
+            self.btn_det_follow.setVisible(False)
             for lbl in self.det_fields.values():
                 lbl.setText("—")
             return
 
         self.btn_det_details.setVisible(True)
+        self.btn_det_follow.setVisible(True)
+        self.btn_det_follow.setStyleSheet(
+            f"background-color:{t['bg_selected']};color:{t['accent']};border:1px solid {t['accent']};padding:2px 8px;"
+            if self.follow_active
+            else f"background-color:{t['bg_panel']};color:{t['text_secondary']};border:1px solid {t['border']};padding:2px 8px;"
+        )
         extra = " · ".join(x for x in (ac.aircraft_type, ac.registration) if x)
         self.lbl_det_title.setText(
             f"<b style='font-size:{title_pt}pt;color:{t['accent']}'>{ac.callsign or ac.icao}</b>  "
             f"<span style='color:{t['text_secondary']}'>{ac.icao}</span>"
             + (f"  <span style='color:{t['text_muted']}'>{extra}</span>" if extra else "")
-        )
-        emg = ac.squawk in ("7700", "7600", "7500")
-        sqk_col = t["alert"] if emg else t["text_secondary"]
-        sqk_prefix = s["emg_sqk"] if emg else "SQK "
-        self.lbl_det_squawk.setText(
-            f"<b style='color:{sqk_col}'>{sqk_prefix}{ac.squawk or '----'}</b>"
         )
 
         metric = self.cfg["units"] == "metric"
@@ -5492,6 +5646,10 @@ class MainWindow(QMainWindow):
     def _select_aircraft(self, icao: str) -> None:
         self.selected_icao = icao
         self.scope.selected_icao = icao
+        if self.follow_active:
+            self._apply_follow_center()
+            self._refresh_views()
+            return
         self.scope.update()
         self._populate_table()
         self._refresh_detail_panel()
@@ -5622,6 +5780,7 @@ class MainWindow(QMainWindow):
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.cfg = dlg.result_config()
+            self.follow_active = False
             self.gps_active = (
                 str(self.cfg.get("location_source", "")) == "gps"
                 or str(self.cfg.get("center_label", "")) == "GPS Position"
