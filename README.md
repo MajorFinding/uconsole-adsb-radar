@@ -8,13 +8,11 @@ PyQt6 ATC radar desktop application for the **ClockworkPi uConsole** with **Rasp
 
 ## Screenshots
 
-| ATC Green · Metric Units (`km / m / km/h`) | Amber CRT · Aviation Units + Live METAR |
-| :---: | :---: |
-| ![ATC Green Theme with Metric Units](screenshots/screenshot_01.jpg) | ![Amber CRT Theme with Live METAR Weather Bar](screenshots/screenshot_02.jpg) |
+<img width="1289" height="729" alt="screenshot 04" src="https://github.com/user-attachments/assets/6717bd0b-3402-4d87-b137-48bdd5e1efe7" />
+<img width="1290" height="731" alt="screenshot 03" src="https://github.com/user-attachments/assets/e6f5d7de-7971-42d7-8f7b-977ee5f6937a" />
+<img width="1287" height="729" alt="screenshot 02" src="https://github.com/user-attachments/assets/c085222e-f7f9-4f74-b47c-554d04e764b4" />
+<img width="1289" height="729" alt="screenshot 01" src="https://github.com/user-attachments/assets/73d3a694-a1e3-4e09-8e69-51d469b24d17" />
 
-| Aircraft Details Popup (Planespotters.net) | Night-Dark · OpenStreetMap Underlay (`No Tint`) + Live Feed |
-| :---: | :---: |
-| ![Aircraft Details Popup with Planespotters Photo](screenshots/screenshot_03.jpg) | ![Night-Dark Theme with OpenStreetMap Radar Underlay](screenshots/screenshot_04.jpg) |
 
 ## Dependencies & AIO v2 Integration
 
